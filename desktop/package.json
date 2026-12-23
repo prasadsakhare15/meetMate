@@ -3,7 +3,8 @@
   "version": "2.0.0",
   "main": "main.js",
   "scripts": {
-    "start": "electron ."
+    "start": "electron .",
+    "test": "electron test_renderer.cjs"
   },
   "devDependencies": {
     "electron": "^33.0.0"

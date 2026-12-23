@@ -2,7 +2,7 @@ from difflib import SequenceMatcher
 
 
 def normalize_text(text):
-
+    """Normalize text for comparison."""
     return " ".join(text.lower().strip().split())
 
 
@@ -12,7 +12,7 @@ def is_duplicate_segment(
     overlap_start,
     overlap_end,
 ):
-
+    """Check whether a segment repeats text in an overlapping time range."""
     current_start = current["start"]
     current_end = current["end"]
 
@@ -25,14 +25,10 @@ def is_duplicate_segment(
         return False
 
     for previous in previous_segments:
-
         previous_start = previous["start"]
         previous_end = previous["end"]
 
-        if (
-            current_end <= previous_start
-            or current_start >= previous_end
-        ):
+        if current_end <= previous_start or current_start >= previous_end:
             continue
 
         previous_text = normalize_text(previous["text"])
@@ -49,10 +45,7 @@ def is_duplicate_segment(
         if similarity >= 0.75:
             return True
 
-        if (
-            current_text in previous_text
-            or previous_text in current_text
-        ):
+        if current_text in previous_text or previous_text in current_text:
             return True
 
     return False
@@ -64,7 +57,7 @@ def deduplicate_segments(
     overlap_start,
     overlap_end,
 ):
-
+    """Remove segments that duplicate text from the previous chunk."""
     result = []
 
     for segment in current_segments:

@@ -1,6 +1,12 @@
 import json
 import os
+import time
+from bisect import bisect_left, bisect_right
 from datetime import datetime
+from pathlib import Path
+
+
+EXPORT_INTERVAL_SECONDS = 30
 
 
 class TranscriptStore:
@@ -24,9 +30,15 @@ class TranscriptStore:
         )
 
         self.segments = []
+        self._initialize_journal()
+
+    def _initialize_journal(self):
+        self.journal = Path(self.json_file).with_suffix(".jsonl")
+        self._last_export = None
+        self._dirty = False
 
     @classmethod
-    def resume(cls, txt_file, json_file):
+    def resume(cls, txt_file, json_file, context=None, saved_segment_count=None):
         """Reopen an existing transcript pair so a resumed meeting appends to it."""
 
         # Bypass __init__ on purpose: it would pick a new timestamp and
@@ -36,8 +48,20 @@ class TranscriptStore:
         store.txt_file = txt_file
         store.json_file = json_file
         store.segments = []
+        store._initialize_journal()
 
-        if os.path.exists(json_file):
+        if store.journal.exists():
+            with store.journal.open("rb+") as file:
+                while line := file.readline():
+                    if not line.endswith(b"\n"):
+                        # A process that stopped mid-write can leave a partial batch.
+                        file.truncate(file.tell() - len(line))
+                        break
+                    store.segments.extend(json.loads(line))
+            store._dirty = bool(store.segments)
+            if context is not None and saved_segment_count is not None:
+                context.add_segments(store.segments[saved_segment_count:])
+        elif os.path.exists(json_file):
 
             try:
 
@@ -54,25 +78,49 @@ class TranscriptStore:
         return store
 
     def add_segments(self, segments):
-        """Add pre-timestamped segments from the client."""
+        """Persist newly accepted segments and return them in input order."""
+        if not segments:
+            return []
 
+        if not self.journal.exists() and self.segments:
+            temporary = self.journal.with_suffix(".jsonl.tmp")
+            temporary.write_text(json.dumps(self.segments, ensure_ascii=False) + "\n", encoding="utf-8")
+            temporary.replace(self.journal)
+
+        accepted = []
         for segment in segments:
-            if self._is_duplicate(segment):
-                continue
+            if not self._is_duplicate(segment):
+                index = bisect_right(self.segments, segment["start"], key=lambda item: item["start"])
+                self.segments.insert(index, segment)
+                accepted.append(segment)
 
-            self.segments.append(segment)
+        if accepted:
+            try:
+                payload = json.dumps(accepted, ensure_ascii=False) + "\n"
+                with self.journal.open("ab+") as file:
+                    offset = file.tell()
+                    try:
+                        file.write(payload.encode("utf-8"))
+                        file.flush()
+                    except OSError:
+                        file.truncate(offset)
+                        raise
+            except (OSError, UnicodeError):
+                for segment in accepted:
+                    self.segments.remove(segment)
+                raise
+            self._dirty = True
 
-        self.segments.sort(key=lambda x: x["start"])
-        self._save()
+        return accepted
 
     def _is_duplicate(self, new_segment):
 
         new_text = new_segment["text"].lower().strip()
 
-        for existing in reversed(self.segments):
-
-            if new_segment["start"] - existing["start"] > 10:
-                break
+        start = new_segment["start"]
+        left = bisect_left(self.segments, start - 10, key=lambda item: item["start"])
+        right = bisect_right(self.segments, start + 10, key=lambda item: item["start"])
+        for existing in self.segments[left:right]:
 
             old_text = existing["text"].lower().strip()
 
@@ -94,7 +142,25 @@ class TranscriptStore:
 
         return False
 
-    def _save(self):
+    def flush_exports(self, force=False):
+        if not self._dirty:
+            return
+        if (
+            not force and self._last_export is not None
+            and time.monotonic() - self._last_export < EXPORT_INTERVAL_SECONDS
+        ):
+            return
+
+        try:
+            self._write_exports()
+        except OSError as error:
+            print(f"Could not update transcript exports: {error}")
+            return
+
+        self._last_export = time.monotonic()
+        self._dirty = False
+
+    def _write_exports(self):
 
         data = {
             "segments": [
@@ -108,10 +174,12 @@ class TranscriptStore:
             ]
         }
 
-        with open(self.json_file, "w", encoding="utf-8") as file:
+        json_temporary = self.json_file + ".tmp"
+        txt_temporary = self.txt_file + ".tmp"
+        with open(json_temporary, "w", encoding="utf-8") as file:
             json.dump(data, file, indent=2, ensure_ascii=False)
 
-        with open(self.txt_file, "w", encoding="utf-8") as file:
+        with open(txt_temporary, "w", encoding="utf-8") as file:
             for segment in self.segments:
                 start = self._format_time(segment["start"])
                 file.write(
@@ -119,6 +187,9 @@ class TranscriptStore:
                     f"{segment['speaker']}: "
                     f"{segment['text']}\n\n"
                 )
+
+        os.replace(json_temporary, self.json_file)
+        os.replace(txt_temporary, self.txt_file)
 
     @staticmethod
     def _format_time(seconds):

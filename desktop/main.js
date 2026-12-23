@@ -1,258 +1,275 @@
-const {
-    app,
-    BrowserWindow,
-    globalShortcut,
-    ipcMain
-} = require("electron");
+const { app, BrowserWindow, globalShortcut, ipcMain } = require("electron");
 
 const path = require("path");
 const fs = require("fs");
 const { spawn } = require("child_process");
+const { randomBytes } = require("crypto");
 const WebSocket = require("ws");
 
 const WINDOW_WIDTH = 420;
 const WINDOW_HEIGHT = 640;
+const skipAgent = process.env.ELECTRON_SKIP_AGENT === "1";
+const uiToken = process.env.MEETING_ASSISTANT_UI_TOKEN ||
+  (skipAgent ? null : randomBytes(32).toString("hex"));
 
 let mainWindow;
 let ws;
 let agentProcess = null;
 let reconnectTimer = null;
 let isQuitting = false;
+let shutdownTimer = null;
 
 function createWindow() {
+  mainWindow = new BrowserWindow({
+    width: WINDOW_WIDTH,
+    height: WINDOW_HEIGHT,
+    frame: false,
+    transparent: true,
+    resizable: false,
+    alwaysOnTop: true,
+    skipTaskbar: false,
+    webPreferences: {
+      preload: path.join(__dirname, "preload.js"),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
 
-    mainWindow = new BrowserWindow({
-        width: WINDOW_WIDTH,
-        height: WINDOW_HEIGHT,
-        frame: false,
-        transparent: true,
-        resizable: false,
-        alwaysOnTop: true,
-        skipTaskbar: false,
-        webPreferences: {
-            preload: path.join(__dirname, "preload.js"),
-            contextIsolation: true,
-            nodeIntegration: false
-        }
-    });
-
-    mainWindow.loadFile(path.join(__dirname, "index.html"));
-    mainWindow.setAlwaysOnTop(true, "floating");
+  mainWindow.loadFile(path.join(__dirname, "index.html"));
+  mainWindow.setAlwaysOnTop(true, "floating");
 }
 
 function resolvePython() {
+  const venvPython = path.join(
+    __dirname,
+    "..",
+    "agent",
+    "venv",
+    "Scripts",
+    "python.exe",
+  );
 
-    const venvPython = path.join(
-        __dirname,
-        "..",
-        "agent",
-        "venv",
-        "Scripts",
-        "python.exe"
-    );
+  if (fs.existsSync(venvPython)) {
+    return venvPython;
+  }
 
-    if (fs.existsSync(venvPython)) {
-        return venvPython;
-    }
-
-    return process.platform === "win32" ? "python" : "python3";
+  return process.platform === "win32" ? "python" : "python3";
 }
 
 function startAgent() {
+  if (skipAgent) {
+    console.log("Skipping agent spawn (ELECTRON_SKIP_AGENT=1)");
+    return;
+  }
 
-    if (process.env.ELECTRON_SKIP_AGENT === "1") {
-        console.log("Skipping agent spawn (ELECTRON_SKIP_AGENT=1)");
-        return;
+  const agentDir = path.join(__dirname, "..", "agent");
+  const python = resolvePython();
+
+  console.log("Starting local agent:", python);
+
+  agentProcess = spawn(python, ["main.py"], {
+    cwd: agentDir,
+    windowsHide: true,
+    env: {
+      ...process.env,
+      PYTHONUNBUFFERED: "1",
+      MEETING_ASSISTANT_UI_TOKEN: uiToken,
+      MEETING_ASSISTANT_MANAGED: "1",
+    },
+  });
+
+  agentProcess.stdout.on("data", (data) => {
+    console.log("[agent]", data.toString().trimEnd());
+  });
+
+  agentProcess.stderr.on("data", (data) => {
+    console.error("[agent]", data.toString().trimEnd());
+  });
+
+  agentProcess.stdin.on("error", (error) => {
+    console.error("Agent shutdown pipe:", error.message);
+  });
+
+  agentProcess.on("error", (error) => {
+    console.error("Could not start the agent:", error.message);
+  });
+
+  agentProcess.on("close", (code) => {
+    console.log("Agent exited with code", code);
+    agentProcess = null;
+    if (isQuitting) {
+      clearTimeout(shutdownTimer);
+      app.quit();
     }
-
-    const agentDir = path.join(__dirname, "..", "agent");
-    const python = resolvePython();
-
-    console.log("Starting local agent:", python);
-
-    agentProcess = spawn(python, ["main.py"], {
-        cwd: agentDir,
-        windowsHide: true,
-        env: {
-            ...process.env,
-            PYTHONUNBUFFERED: "1"
-        }
-    });
-
-    agentProcess.stdout.on("data", (data) => {
-        console.log("[agent]", data.toString().trimEnd());
-    });
-
-    agentProcess.stderr.on("data", (data) => {
-        console.error("[agent]", data.toString().trimEnd());
-    });
-
-    agentProcess.on("exit", (code) => {
-        console.log("Agent exited with code", code);
-        agentProcess = null;
-    });
+  });
 }
 
 function stopAgent() {
+  if (!agentProcess) {
+    return;
+  }
 
-    if (!agentProcess) {
-        return;
-    }
+  const pid = agentProcess.pid;
 
-    const pid = agentProcess.pid;
+  if (process.platform === "win32" && pid) {
+    spawn("taskkill", ["/pid", String(pid), "/t", "/f"], {
+      windowsHide: true,
+    });
+  } else {
+    agentProcess.kill("SIGTERM");
+  }
 
-    if (process.platform === "win32" && pid) {
-        spawn("taskkill", ["/pid", String(pid), "/t", "/f"], {
-            windowsHide: true
-        });
-    } else {
-        agentProcess.kill("SIGTERM");
-    }
-
-    agentProcess = null;
 }
 
 function sendToAgent(message) {
-
-    if (ws && ws.readyState === 1) {
-        ws.send(JSON.stringify(message));
-    }
+  if (ws && ws.readyState === 1) {
+    ws.send(JSON.stringify(message));
+  }
 }
 
 function connectToBackend() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
 
-    if (reconnectTimer) {
-        clearTimeout(reconnectTimer);
-        reconnectTimer = null;
+  if (isQuitting) {
+    return;
+  }
+
+  if (ws) {
+    try {
+      ws.removeAllListeners();
+      ws.close();
+    } catch (error) {
+      // ignore
+    }
+  }
+
+  if (!uiToken) {
+    console.error("Set MEETING_ASSISTANT_UI_TOKEN to match the manually started agent.");
+    return;
+  }
+
+  ws = new WebSocket("ws://127.0.0.1:8765", {
+    headers: { Authorization: `Bearer ${uiToken}` },
+  });
+
+  ws.on("open", () => {
+    console.log("Connected to Python backend");
+
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send("backend-status", "connected");
     }
 
-    if (isQuitting) {
-        return;
+    sendToAgent({ type: "LIST_DEVICES" });
+  });
+
+  ws.on("message", (data) => {
+    let parsed;
+
+    try {
+      parsed = JSON.parse(data.toString());
+    } catch (error) {
+      console.error("Invalid backend message:", error);
+      return;
     }
 
-    if (ws) {
-        try {
-            ws.removeAllListeners();
-            ws.close();
-        } catch (error) {
-            // ignore
-        }
+    console.log("Backend message:", parsed.type);
+
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      return;
     }
 
-    ws = new WebSocket("ws://127.0.0.1:8765");
+    const sendToRenderer = () => {
+      mainWindow.webContents.send("backend-message", parsed);
+    };
 
-    ws.on("open", () => {
-        console.log("Connected to Python backend");
+    if (mainWindow.webContents.isLoading()) {
+      mainWindow.webContents.once("did-finish-load", sendToRenderer);
+      return;
+    }
 
-        if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send("backend-status", "connected");
-        }
+    sendToRenderer();
+  });
 
-        sendToAgent({ type: "LIST_DEVICES" });
-    });
+  ws.on("close", () => {
+    console.log("Backend disconnected");
 
-    ws.on("message", (data) => {
-        let parsed;
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send("backend-status", "disconnected");
+    }
 
-        try {
-            parsed = JSON.parse(data.toString());
-        } catch (error) {
-            console.error("Invalid backend message:", error);
-            return;
-        }
+    if (!isQuitting) {
+      reconnectTimer = setTimeout(connectToBackend, 2000);
+    }
+  });
 
-        console.log("Backend message:", parsed.type);
-
-        if (!mainWindow || mainWindow.isDestroyed()) {
-            return;
-        }
-
-        const sendToRenderer = () => {
-            mainWindow.webContents.send("backend-message", parsed);
-        };
-
-        if (mainWindow.webContents.isLoading()) {
-            mainWindow.webContents.once("did-finish-load", sendToRenderer);
-            return;
-        }
-
-        sendToRenderer();
-    });
-
-    ws.on("close", () => {
-        console.log("Backend disconnected");
-
-        if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send("backend-status", "disconnected");
-        }
-
-        if (!isQuitting) {
-            reconnectTimer = setTimeout(connectToBackend, 2000);
-        }
-    });
-
-    ws.on("error", (error) => {
-        console.error("Backend socket error:", error.message);
-    });
+  ws.on("error", (error) => {
+    console.error("Backend socket error:", error.message);
+  });
 }
 
 ipcMain.on("close-window", () => {
-    if (mainWindow) {
-        mainWindow.close();
-    }
-});
-
-ipcMain.on("regenerate", () => {
-    sendToAgent({ type: "HELP_ME" });
+  if (mainWindow) {
+    mainWindow.close();
+  }
 });
 
 ipcMain.on("REQUEST_HELP", () => {
-    sendToAgent({ type: "HELP_ME" });
+  sendToAgent({ type: "HELP_ME" });
 });
 
 ipcMain.on("agent-message", (_event, message) => {
-    sendToAgent(message);
+  sendToAgent(message);
 });
 
 ipcMain.on("toggle-collapse", (_event, isCollapsed) => {
-    if (!mainWindow) {
-        return;
-    }
+  if (!mainWindow) {
+    return;
+  }
 
-    if (isCollapsed) {
-        mainWindow.setSize(WINDOW_WIDTH, 64);
-    } else {
-        mainWindow.setSize(WINDOW_WIDTH, WINDOW_HEIGHT);
-    }
+  if (isCollapsed) {
+    mainWindow.setSize(WINDOW_WIDTH, 64);
+  } else {
+    mainWindow.setSize(WINDOW_WIDTH, WINDOW_HEIGHT);
+  }
 });
 
 app.whenReady().then(() => {
-    startAgent();
-    createWindow();
+  startAgent();
+  createWindow();
 
-    globalShortcut.register("CommandOrControl+Space", () => {
-        sendToAgent({ type: "HELP_ME" });
+  globalShortcut.register("CommandOrControl+Space", () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send("hotkey");
+    }
+  });
 
-        if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send("hotkey");
-        }
-    });
-
-    setTimeout(connectToBackend, 800);
+  setTimeout(connectToBackend, 800);
 });
 
-app.on("before-quit", () => {
-    isQuitting = true;
+app.on("before-quit", (event) => {
+  if (isQuitting) {
+    if (agentProcess) event.preventDefault();
+    return;
+  }
 
-    if (reconnectTimer) {
-        clearTimeout(reconnectTimer);
-    }
+  isQuitting = true;
 
-    globalShortcut.unregisterAll();
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+  }
 
-    if (ws) {
-        ws.close();
-    }
+  globalShortcut.unregisterAll();
 
-    stopAgent();
+  if (ws) {
+    ws.close();
+  }
+
+  if (agentProcess) {
+    event.preventDefault();
+    shutdownTimer = setTimeout(stopAgent, 90000);
+    agentProcess.stdin.end();
+  }
 });

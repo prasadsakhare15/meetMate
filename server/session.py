@@ -4,18 +4,32 @@ import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from difflib import SequenceMatcher
+from typing import Literal
 
 from fastapi import WebSocket
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from conversation_processor import ConversationProcessor
 from llm_client import LLMClient
-from meeting_registry import REGISTRY
+from meeting_registry import REGISTRY, is_meeting_id
 
 
 AUTO_SUGGEST_COOLDOWN = 45         # default; env AUTO_SUGGEST_COOLDOWN overrides
 AUTO_SUGGEST_WAIT_S = 1.0          # merge window before an auto-suggest fires
 AUTO_SUGGEST_MAX_WAIT_S = 3.0      # cap while OTHERS keeps talking
 AUTO_SUGGEST_MIN_INTERVAL_S = 5.0  # burst guard for cooldown overrides
+
+
+class TranscriptSegment(BaseModel):
+    model_config = ConfigDict(strict=True, allow_inf_nan=False)
+
+    speaker: Literal["YOU", "OTHERS"]
+    start: float = Field(ge=0)
+    end: float = Field(ge=0)
+    text: str
+
+
+SEGMENTS_PAYLOAD = TypeAdapter(list[TranscriptSegment])
 
 
 def _env_float(name, default):
@@ -139,10 +153,15 @@ class MeetingSession:
         if self.state is None:
             return
 
-        if self.state.is_current(self.generation):
-            self.state.websocket = None
-            self.state.touch()
-            self.state.save()
+        if self.state.is_current(self.generation) and self.state.websocket is self.websocket:
+            try:
+                self.state.touch()
+                self.state.save()
+                self.state.store.flush_exports(force=True)
+            except OSError as error:
+                print(f"Could not checkpoint the meeting on disconnect: {error}")
+            finally:
+                self.state.websocket = None
 
     # =================================================
     # MESSAGE ROUTING
@@ -156,14 +175,14 @@ class MeetingSession:
             await self.send_error("Invalid JSON message.")
             return
 
+        if not isinstance(message, dict):
+            await self.send_error("Expected a JSON object.")
+            return
+
         msg_type = message.get("type")
 
         if msg_type == "START_MEETING":
             await self._handle_start_meeting(message)
-            return
-
-        if msg_type == "END_MEETING":
-            self._handle_end_meeting(message)
             return
 
         if self.state is None:
@@ -173,8 +192,19 @@ class MeetingSession:
             return
 
         # Every non-start message is gated on who owns the meeting.
-        if self.state.owner_user_id != self.user_id:
+        if (
+            self.state.owner_user_id != self.user_id
+            or not self.state.is_current(self.generation)
+        ):
             await self.send_error("Not your meeting.")
+            return
+
+        if message.get("meeting_id", self.state.meeting_id) != self.state.meeting_id:
+            await self.send_error("Message does not match the active meeting.")
+            return
+
+        if msg_type == "END_MEETING":
+            await self._handle_end_meeting()
             return
 
         self.state.touch()
@@ -190,20 +220,28 @@ class MeetingSession:
 
         meeting_id = message.get("meeting_id")
 
-        if not meeting_id:
-            await self.send_error("START_MEETING requires a meeting_id.")
+        if not is_meeting_id(meeting_id):
+            await self.send_error("START_MEETING requires a valid meeting UUID.")
             return
 
-        state, created = REGISTRY.get_or_create(meeting_id)
-
-        # A brand-new meeting must be owned by the current user.
-        if created:
-            state.owner_user_id = self.user_id
+        try:
+            state, created = REGISTRY.get_or_create(meeting_id, self.user_id)
+        except ValueError as error:
+            await self.send_error(str(error))
+            return
 
         # Only the owner of a meeting may attach to it.
         if state.owner_user_id != self.user_id:
             await self.send_error("Not your meeting.")
             return
+
+        if state.ended:
+            await self.send_error("This meeting has already ended.")
+            return
+
+        if self.state is not None and self.state is not state:
+            await self._cancel_auto_suggest()
+            self._detach_sync()
 
         self.state = state
         self.generation = state.attach(self.websocket)
@@ -222,27 +260,16 @@ class MeetingSession:
             "segment_count": len(state.store.segments),
         })
 
-    def _handle_end_meeting(self, message):
-
-        meeting_id = message.get("meeting_id")
-
-        if not meeting_id and self.state is not None:
-            meeting_id = self.state.meeting_id
-
-        if not meeting_id:
-            return
-
-        state = REGISTRY.end(meeting_id)
-
-        if state is not None:
-            print(
-                f"Meeting {meeting_id} ended "
-                f"({len(state.store.segments)} segments)."
-            )
-
-        if self.state is not None and self.state.meeting_id == meeting_id:
-            self.state = None
-            self.generation = None
+    async def _handle_end_meeting(self):
+        state = REGISTRY.end(self.state.meeting_id, self.user_id)
+        state.websocket = None
+        self.state = None
+        self.generation = None
+        await self._cancel_auto_suggest()
+        print(
+            f"Meeting {state.meeting_id} ended "
+            f"({len(state.store.segments)} segments)."
+        )
 
     # =================================================
     # SEGMENTS
@@ -250,29 +277,40 @@ class MeetingSession:
 
     async def _handle_segments(self, message):
 
-        segments = message.get("segments", [])
+        try:
+            payload = SEGMENTS_PAYLOAD.validate_python(message.get("segments", []))
+        except ValidationError:
+            await self.send_error("Invalid transcript segments.")
+            return
 
-        if not segments:
+        if any(segment.end < segment.start for segment in payload):
+            await self.send_error("Transcript segment ends before it starts.")
+            return
+
+        if not payload:
             return
 
         # Phase 0 timing: epoch ms, comparable with the agent's logs.
         print(
-            f"[timing] segments_received n={len(segments)} "
+            f"[timing] segments_received n={len(payload)} "
             f"ts_ms={int(time.time() * 1000)}"
         )
 
         store = self.state.store
         context = self.state.context
 
-        combined = self.processor.process(segments)
+        combined = self.processor.process([segment.model_dump() for segment in payload])
         combined.sort(key=lambda x: x["start"])
 
-        store.add_segments(combined)
+        combined = store.add_segments(combined)
+        if not combined:
+            return
         context.add_segments(combined)
 
         # Persist before the slow LLM work below, so a crash mid-call does
         # not lose the segments we just accepted.
         self.state.save()
+        store.flush_exports()
 
         await self._maybe_summarize_pending()
 
@@ -309,8 +347,6 @@ class MeetingSession:
                 self._auto_merge_dirty = True
         elif others_questions and self._should_auto_suggest(others_questions):
             self._queue_auto_suggest(others_questions)
-
-        self.state.save()
 
     # =================================================
     # AUTO-SUGGEST MERGE WINDOW (Phase 4)
@@ -391,15 +427,10 @@ class MeetingSession:
             )
 
             try:
-                await self._generate_and_send_suggestion(
-                    meeting_context,
-                    auto=True,
-                )
-                self.state.last_auto_suggest = time.time()
-                self.state.last_auto_question = " ".join(
-                    self._auto_pending_texts
-                )
-                self.state.save()
+                if await self._generate_and_send_suggestion(meeting_context):
+                    self.state.last_auto_suggest = time.time()
+                    self.state.last_auto_question = " ".join(self._auto_pending_texts)
+                    self.state.save()
             except Exception as e:
                 print(f"Auto-suggest error: {e}")
 
@@ -425,7 +456,8 @@ class MeetingSession:
 
     async def _maybe_summarize_pending(self):
 
-        context = self.state.context
+        state = self.state
+        context = state.context
         pending = context.get_pending_summary()
 
         if not pending:
@@ -434,9 +466,9 @@ class MeetingSession:
         cleaned = self.processor.process(pending)
         conversation = self.processor.build_conversation(cleaned)
 
-        context.clear_pending_summary()
-
         if not conversation.strip():
+            context.clear_pending_summary(len(pending))
+            state.save()
             return
 
         print(f"\nSummarizing {len(pending)} aged segments...")
@@ -450,9 +482,12 @@ class MeetingSession:
                 conversation,
             )
 
+            if not state.is_current(self.generation):
+                return
+            context.clear_pending_summary(len(pending))
             for bullet in bullets:
                 context.add_summary_item(bullet)
-                print(f"  + {bullet}")
+            state.save()
 
         except Exception as e:
             print(f"Summary error: {e}")
@@ -473,23 +508,20 @@ class MeetingSession:
 
         meeting_context = self.state.context.build_context()
 
-        if not meeting_context.strip():
+        if not self.state.context.get_recent_conversation() and not self.state.context.summary:
+            await self.send({
+                "type": "SUGGESTION",
+                "meeting_id": self.state.meeting_id,
+                "question_detected": False,
+            })
             await self.send_status("LISTENING")
             return
 
-        try:
-            await self._generate_and_send_suggestion(
-                meeting_context,
-                auto=False,
-            )
-        except Exception as e:
-            print(f"LLM error: {e}")
-            await self.send_status("ERROR")
+        await self._generate_and_send_suggestion(meeting_context)
 
     async def _generate_and_send_suggestion(
         self,
         meeting_context: str,
-        auto=False,  # noqa: ARG002
     ):
 
         await self.send_status("THINKING...")
@@ -498,11 +530,15 @@ class MeetingSession:
 
         llm_started = time.time()
 
-        suggestion = await loop.run_in_executor(
-            self.executor,
-            self.llm.generate_suggestions,
-            meeting_context,
-        )
+        try:
+            suggestion = await loop.run_in_executor(
+                self.executor, self.llm.generate_suggestions, meeting_context
+            )
+        except Exception as e:
+            print(f"LLM error: {e}")
+            await self.send({"type": "SUGGESTION_ERROR", "meeting_id": self.state.meeting_id})
+            await self.send_status("LISTENING")
+            return False
 
         print(
             f"[timing] llm_done duration_s={time.time() - llm_started:.3f} "
@@ -515,6 +551,7 @@ class MeetingSession:
 
         await self.send({
             "type": "SUGGESTION",
+            "meeting_id": self.state.meeting_id,
             "question_detected": suggestion.get(
                 "question_detected", True
             ),
@@ -526,6 +563,7 @@ class MeetingSession:
         })
 
         await self.send_status("LISTENING")
+        return True
 
     # =================================================
     # SENDING

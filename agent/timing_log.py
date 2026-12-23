@@ -1,4 +1,4 @@
-"""Timestamped stage logging for end-to-end latency measurement (Phase 0).
+"""Timestamped stage logging for end-to-end latency measurement.
 
 Each pipeline stage logs exactly one event, in this canonical order:
 
@@ -38,11 +38,13 @@ STAGE_ORDER = (
 
 
 def _env_enabled():
+    """Return whether timing logs are enabled by environment settings."""
     value = os.getenv("TIMING_LOG", "1")
     return str(value).strip().lower() not in ("0", "false", "no", "off")
 
 
 def _stats(values, digits=3):
+    """Summarize numeric values with count, mean, minimum, and maximum."""
     if not values:
         return None
     return {
@@ -57,6 +59,7 @@ class TimingLog:
     """Thread-safe stage logger. Use the module-level ``TIMING`` instance."""
 
     def __init__(self):
+        """Initialize the event store and lazy file state."""
         self._lock = threading.Lock()
         self._events = []
         self._file = None
@@ -93,7 +96,6 @@ class TimingLog:
         """Record one pipeline stage event. Safe to call from any thread."""
 
         with self._lock:
-
             if not self._ensure_open():
                 return
 
@@ -101,11 +103,9 @@ class TimingLog:
 
             record = {
                 "stage": stage,
-                "ts_ms": int(now * 1000),          # epoch: cross-process compare
+                "ts_ms": int(now * 1000),  # epoch: cross-process compare
                 "t_ms": int((now - self._started) * 1000),  # since agent start
-                "iso": datetime.fromtimestamp(now).isoformat(
-                    timespec="milliseconds"
-                ),
+                "iso": datetime.fromtimestamp(now).isoformat(timespec="milliseconds"),
             }
 
             if key is not None:
@@ -121,7 +121,7 @@ class TimingLog:
 
     @staticmethod
     def _format(record):
-
+        """Format one timing event for the console."""
         line = f"[+{record['t_ms'] / 1000:8.3f}s] {record['stage']:<16}"
 
         if record.get("key"):
@@ -142,16 +142,15 @@ class TimingLog:
         """Write the summary file and stop logging. Safe to call twice."""
 
         with self._lock:
-
             if self._file is None:
                 return
 
             summary = self._summarize()
 
             summary_path = self._path.with_name(
-                self._path.name
-                .replace("timings-", "summary-")
-                .replace(".jsonl", ".json")
+                self._path.name.replace("timings-", "summary-").replace(
+                    ".jsonl", ".json"
+                )
             )
             summary_path.write_text(
                 json.dumps(summary, indent=2),
@@ -165,14 +164,14 @@ class TimingLog:
             self._print_summary(summary, summary_path)
 
     def _summarize(self):
-
+        """Build stage counts, elapsed-time deltas, and RTF statistics."""
         stage_index = {stage: i for i, stage in enumerate(STAGE_ORDER)}
 
         counts = {}
-        deltas = {}          # "stage_a->stage_b" -> [ms, ...]
+        deltas = {}  # "stage_a->stage_b" -> [ms, ...]
         rtf_others = []
         rtf_you = []
-        keyed = {}           # key -> [records in arrival order]
+        keyed = {}  # key -> [records in arrival order]
 
         # Nearest preceding events for the suggestion chain (those events
         # carry no chunk key).
@@ -180,10 +179,10 @@ class TimingLog:
         prev_llm_ms = None
 
         def add_delta(label, ms):
+            """Add one elapsed-time sample to its summary group."""
             deltas.setdefault(label, []).append(round(ms, 3))
 
         for record in sorted(self._events, key=lambda r: r["ts_ms"]):
-
             stage = record["stage"]
             counts[stage] = counts.get(stage, 0) + 1
 
@@ -219,7 +218,10 @@ class TimingLog:
 
             if group:
                 previous = group[-1]
-                if stage_index.get(stage) == stage_index.get(previous["stage"], -99) + 1:
+                if (
+                    stage_index.get(stage)
+                    == stage_index.get(previous["stage"], -99) + 1
+                ):
                     add_delta(
                         f"{previous['stage']}->{stage}",
                         record["ts_ms"] - previous["ts_ms"],
@@ -235,8 +237,7 @@ class TimingLog:
             "events": len(self._events),
             "counts": counts,
             "deltas": {
-                label: _stats(values)
-                for label, values in sorted(deltas.items())
+                label: _stats(values) for label, values in sorted(deltas.items())
             },
             "rtf_others": _stats(rtf_others),
             "rtf_you": _stats(rtf_you),
@@ -244,7 +245,7 @@ class TimingLog:
 
     @staticmethod
     def _print_summary(summary, summary_path):
-
+        """Print the timing summary and the path where it was saved."""
         print("\n" + "=" * 70)
         print("TIMING SUMMARY")
         print("=" * 70)

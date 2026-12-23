@@ -1,7 +1,7 @@
 # Meeting Assistant — Coding Context
 
 > Working context for coding sessions. **Update this file at the end of every
-> phase** (status, decisions, verification results). Last updated: after Phase 8 (HELP ME Cut & Drain).
+> phase** (status, decisions, verification results). Last updated: after limiting Silero VAD CPU threads.
 
 ## Project shape & hard rules
 
@@ -9,11 +9,12 @@
   `desktop/` (Electron floating UI), `server/` (FastAPI WS: context, LLM via Groq).
 - **Privacy rule (never change):** raw audio never leaves the machine; only
   transcribed text goes to the cloud.
-- **WebSocket message format: unchanged so far** — keep it that way; if a phase
-  must change it, state exactly what changed.
+- Keep WebSocket message formats stable. The desktop socket now requires a
+  bearer token and forwards `CLOUD_STATUS` plus `DEVICES.cloud_connected`.
+  The server validates meeting UUIDs and the active meeting for subsequent messages.
 - Constraints: CPU-only, Windows/WASAPI primary, Faster-Whisper `int8`,
-  keep old chunk path working behind `SEGMENTATION_MODE=chunk|vad` (default
-  `chunk`) for before/after comparison, small focused changes only, no new
+  keep the chunk path working behind `SEGMENTATION_MODE=chunk|vad` (default
+  `vad`) for before/after comparison, small focused changes only, no new
   dependencies without saying why.
 - Session rules: read relevant files first, present a short plan before coding,
   give exact commands + expected output after each phase, **stop after each
@@ -35,7 +36,7 @@
 
 ## Current pipeline
 
-**chunk (default, "before" path):** 30 s + 5 s overlap WAVs →
+**chunk (optional, "before" path):** 30 s + 5 s overlap WAVs →
 `TranscriptionWorker` (beam_size=5, vad_filter, condition_on_previous_text=True —
 **kept byte-identical as the comparison baseline**) → dedup on overlap →
 `SEGMENTS` to cloud → server auto-suggests on OTHERS question behind a **45 s
@@ -75,7 +76,7 @@ auto-suggests as before. Phase-0 chain per segment:
   loses when only questions are pending. `stop()` discards the backlog (meeting
   is over) and clears memory.
 - **Worker stopped before `END_MEETING`** in `stop_capture` so an in-flight
-  segment still lands inside the meeting (join timeout 10 s; daemon thread).
+  segment can finish inside the meeting (join timeout 60 s; daemon thread).
 - **Config via env, fail-loud:** invalid `SEGMENTATION_MODE`/`VAD_*` abort with
   a clear `SystemExit`.
 - Segmenter loads in `start_capture` (vad) *before* streams open; fresh
@@ -108,6 +109,9 @@ use), `WHISPER_DEVICE=cpu`,
 server: `AUTO_SUGGEST_COOLDOWN=45`, `AUTO_SUGGEST_WAIT_S=1`,
 `AUTO_SUGGEST_MAX_WAIT_S=3`, `AUTO_SUGGEST_MIN_INTERVAL_S=5` (all read in
 `MeetingSession.__init__` — dotenv runs after module import),
+`GROQ_MODEL` (default `openai/gpt-oss-20b`, read in `llm_client.py`),
+`MEETING_TTL_SECONDS` (default `21600` = 6 h — how long an idle meeting stays
+resumable, read in `meeting_registry.py`),
 `VAD_THRESHOLD=0.5`, `VAD_SILENCE_MS=600`, `VAD_PRE_PAD_MS=250`,
 `VAD_POST_PAD_MS=250`, `VAD_MAX_SEGMENT_S=12`, `VAD_CUT_LOOKAHEAD_S=2`,
 `VAD_OVERLAP_S=1`, `SILERO_VAD_PATH` (optional override).
@@ -120,6 +124,10 @@ server: `AUTO_SUGGEST_COOLDOWN=45`, `AUTO_SUGGEST_WAIT_S=1`,
   `_meeting_epoch`; `_flush_and_request_help` (Phase 8: cut + drain + help_me
   in a daemon thread); `_segmenter_lock` guards segmenter across main loop,
   stop_capture, and help_me threads.
+- `ui_server.py` — WS server on `127.0.0.1:8765` for the Electron UI
+  (`_handler` per client, `send` broadcasts via `run_coroutine_threadsafe`);
+  messages sent before the UI attaches are queued in `pending` (last 20 kept),
+  so pre-login UI pushes (status/devices) are not lost.
 - `segment_worker.py` — `_SegmentQueue` + `SegmentWorker` (Phase 3): tuning
   kwargs, same-channel `previous_text` prompt chain, dedup safety net only on
   `segment.start < previous_end[channel]`, `transcript_ready` timing event.
@@ -138,13 +146,22 @@ server: `AUTO_SUGGEST_COOLDOWN=45`, `AUTO_SUGGEST_WAIT_S=1`,
 - `cloud_client.py` — WS + offline buffer; `send_segments(key=)` logs `cloud_sent`.
 - `auth_client.py` — HTTP client handling `/auth/login`, `/auth/register`, and `/auth/update-password` with the cloud server.
 - `timing_log.py` — `TIMING.event(stage, key=..., **fields)`; summary at close.
-- Server: `main.py` (FastAPI routes: `/auth/*`, `/ws`), `users.py` (SQLite/Postgres user repository with PBKDF2-HMAC password hashing, JWT issue, `update_password`), `session.py` (`_handle_segments` → `_should_auto_suggest` gate →
+- Server: `main.py` (FastAPI routes: `GET /health`, `/auth/register`,
+  `/auth/login`, `/auth/update-password`, `/ws`), `auth.py` (stateless WS JWT
+  extraction: `Authorization: Bearer` header → query string → first inbound
+  JSON frame; `get_verified_user_id` rejects with close code **4401**),
+  `users.py` (SQLite `users.db` user repository — `DATABASE_URL` is read but
+  **unused, no Postgres support yet** — PBKDF2-HMAC password hashing, 12-hour
+  HS256 JWTs signed by a key persisted in `.secret_key`, `update_password`),
+  `session.py` (`_handle_segments` → `_should_auto_suggest` gate →
   `_queue_auto_suggest` → `_auto_suggest_after_wait` task →
   `_generate_and_send_suggestion`; `_handle_help_me` cancels pending auto;
-  `_similar_question` helper; `[timing]` prints), `meeting_registry.py`
-  (persisted `last_auto_suggest` + `last_auto_question`),
+  `_similar_question` helper; `[timing]` prints),
+  `meeting_registry.py` (persisted `last_auto_suggest` + `last_auto_question`),
   `conversation_processor.py` (`find_questions`), `meeting_context.py`
   (5-min window + summaries, `_format_time` — why timestamps are relative),
+  `transcript_store.py` (per-meeting JSON/TXT transcript files, server-side
+  dedup on add; `resume()` reopens an ended meeting's files without re-timestampping),
   `llm_client.py` (Groq; `LLMClient()` raises without `GROQ_API_KEY` — tests
   set a dummy and swap in a fake), `Dockerfile` (containerized server setup).
 
@@ -278,6 +295,53 @@ None planned — all phases are done. Re-run the checks any time with:
 cd agent && venv\Scripts\activate && python test_pipeline.py && python verify_pipeline.py
 ```
 
+## Meeting ownership and delivery hardening
+
+- Electron supplies the loopback token and closes the child stdin pipe on quit.
+  The agent invokes the normal stop/drain path before process exit. Workers bind
+  their delivery to the original meeting ID, including on join timeout.
+- The cloud client waits for the authenticated greeting, preserves the head on
+  socket send failure, and reattaches to each meeting in queue order. Buffered
+  messages are in memory and do not have server persistence acknowledgments.
+- Meeting state saves the owner and a transcript segment count. The transcript
+  journal recovers segments written after the last context snapshot. Existing
+  JSON transcripts are loaded until their journals are created. Ownerless
+  snapshots stay unclaimable.
+- Run the stubbed agent regression suite with `python -B test_pipeline.py` in
+  `agent/` and server regressions with `python -B -m unittest -v test_meetings`
+  in `server/`, using their respective virtual environments.
+- Verification passed all 15 agent checks and 8 server checks. The local
+  WebSocket smoke tests covered authenticated desktop messaging and FastAPI
+  registration, sign-in, transcript delivery, disk recovery, Help Me with a
+  stubbed LLM, and stop. Live audio capture and Groq were outside this run.
+
+## Desktop suggestion and audio UI
+
+- The desktop shows the reply first, optional question, follow-up and key point,
+  and distinct loading, no-question, offline, and retry states. An inference
+  failure emits `SUGGESTION_ERROR`. Suggestion events carry `meeting_id`.
+- The local protocol adds `TEST_AUDIO`, `AUDIO_TEST`, `AUDIO_LEVELS`,
+  `TRANSCRIPT_PREVIEW`, `SIGN_OUT`, and `SIGNED_OUT`. Device snapshots carry
+  the username, meeting start time, and audio-test state. Audio tests read
+  device levels without buffering raw audio for transcription.
+- The renderer keeps up to 12 timestamped transcript lines per meeting and
+  clears them at sign-out. It displays levels from both sources, a recording
+  timer, and a compact stop control while the window is collapsed.
+- The microphone dropdown and device resolver accept WASAPI capture endpoints
+  and exclude speaker loopback. The focused device-filter regression passed.
+- Verification passed 16 agent checks, 9 server checks, and 17 renderer checks
+  (`npm test` from `desktop/`). Renderer checks use stubbed agent messages.
+
+## Silero VAD CPU budget
+
+- Each channel has separate ONNX encoder and decoder sessions. Limit each
+  session to one thread and disable intra-op spinning so the sessions leave
+  CPU time for Whisper. Timing logs from the slow live run showed 286 seconds
+  of local transcription for 66 seconds of segmented audio.
+- With both VAD channels active in a local replay, `base.en` int8 decoded the
+  9.36-second speech fixture in 0.98 seconds (median of three runs). The old
+  ONNX thread settings took 93.87 seconds on one run, with identical text.
+
 ## Known gaps / gotchas
 
 - `verify_pipeline.py` snapshots the timing file **after** pass 2 on purpose:
@@ -292,9 +356,8 @@ cd agent && venv\Scripts\activate && python test_pipeline.py && python verify_pi
 - `DRAIN_TIMEOUT_S = 15.0` in `main.py` is a module constant, not an env var:
   if stop ever needs to wait longer than 15 s for the queue, make it
   configurable.
-- If a worker thread ever outlives `stop()` (60 s join), it is a daemon and
-  can still send after `END_MEETING`; the code now prints a loud warning in
-  that case but does not prevent it.
+- If a worker thread outlives `stop()` (60 s join), the client rejects its late
+  transcript once the original meeting has closed.
 - Long bash heredocs have occasionally eaten a script's trailing marker line —
   prefer short scripts or a temp test file; always assert exit codes.
 - Windows/bash: use POSIX syntax, forward slashes; Python is

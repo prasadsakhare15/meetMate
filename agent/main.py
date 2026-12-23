@@ -1,5 +1,5 @@
-import json
 import os
+import sys
 import threading
 import time
 import uuid
@@ -20,14 +20,13 @@ from ui_server import UIServer
 
 load_dotenv(Path(__file__).resolve().parent / ".env")
 
-# "chunk" = fixed 30 s chunks (original path).
-# "vad"   = ~30 ms frames + VAD segmentation (Phases 2-3).
-SEGMENTATION_MODE = os.getenv("SEGMENTATION_MODE", "chunk").strip().lower()
+# "vad"   = ~30 ms frames + speech-based segmentation (default).
+# "chunk" = fixed 30 s chunks (available as an alternative).
+SEGMENTATION_MODE = os.getenv("SEGMENTATION_MODE", "vad").strip().lower()
 
 if SEGMENTATION_MODE not in ("chunk", "vad"):
     raise SystemExit(
-        f"Invalid SEGMENTATION_MODE={SEGMENTATION_MODE!r} — "
-        f"use 'chunk' or 'vad'."
+        f"Invalid SEGMENTATION_MODE={SEGMENTATION_MODE!r} — use 'chunk' or 'vad'."
     )
 
 CHUNK_DURATION = 30
@@ -39,8 +38,11 @@ DRAIN_TIMEOUT_S = 15.0
 
 
 class MeetingAgent:
-
     def __init__(self):
+        """Create the capture, UI, cloud, and transcription components."""
+        ui_token = os.getenv("MEETING_ASSISTANT_UI_TOKEN")
+        if not ui_token:
+            raise SystemExit("Set MEETING_ASSISTANT_UI_TOKEN for the local desktop connection.")
 
         self.capture = DualAudioCapture(
             chunk_duration=CHUNK_DURATION,
@@ -48,7 +50,7 @@ class MeetingAgent:
             mode=SEGMENTATION_MODE,
         )
 
-        self.ui_server = UIServer()
+        self.ui_server = UIServer(ui_token)
         self.cloud_client = CloudClient()
         self.transcriber = None
         self.worker = None
@@ -57,13 +59,11 @@ class MeetingAgent:
         self._segmenter_lock = threading.Lock()
         self._running = True
 
-        # Phase 1: vad-mode frame accounting (reported every ~10 s).
+        # VAD frame counts are reported about every 10 seconds.
         self._vad_counts = {"YOU": 0, "OTHERS": 0}
         self._vad_report_start = time.monotonic()
 
-        # Phase 2/3: VAD segmenter (vad mode only), segment numbering,
-        # and error bookkeeping; the transcription backlog lives in the
-        # worker's priority queue.
+        # VAD-only segmentation state and error bookkeeping.
         self.segmenter = None
         self._vad_segment_number = 0
         self._vad_errors = 0
@@ -75,14 +75,22 @@ class MeetingAgent:
         # False until the desktop UI signs in; all UI pushes except auth
         # messages wait for it.
         self.authenticated = False
+        self.user_id = None
+        self.username = None
+        self.cloud_status = "disconnected"
+        self.capture_started_at = None
+        self._next_level_update = 0.0
 
     def start(self):
-
+        """Start services and process captured audio until shutdown."""
         self.ui_server.set_message_callback(self.handle_ui_message)
         self.ui_server.start()
 
         self.cloud_client.set_message_callback(self.handle_cloud_message)
         self.cloud_client.start()
+
+        if os.getenv("MEETING_ASSISTANT_MANAGED") == "1":
+            threading.Thread(target=self._wait_for_desktop_exit, daemon=True).start()
 
         self._send_status("Loading Whisper...")
         threading.Thread(
@@ -99,6 +107,7 @@ class MeetingAgent:
 
         try:
             while self._running:
+                self._publish_audio_levels()
                 if SEGMENTATION_MODE == "vad":
                     self._process_vad_frames()
                     time.sleep(0.05)
@@ -118,9 +127,7 @@ class MeetingAgent:
                             key=f"chunk-{chunk_number}",
                             chunk=chunk_number,
                         )
-                        print(
-                            f"\n========== CHUNK {chunk_number} queued =========="
-                        )
+                        print(f"\n========== CHUNK {chunk_number} queued ==========")
                         self.worker.submit(
                             system_file,
                             mic_file,
@@ -135,8 +142,16 @@ class MeetingAgent:
         finally:
             self.shutdown()
 
-    def _load_transcriber(self):
+    def _wait_for_desktop_exit(self):
+        """Electron closes the child stdin pipe when it quits."""
+        sys.stdin.read()
+        self.ui_server.loop.call_soon_threadsafe(self._stop_running)
 
+    def _stop_running(self):
+        self._running = False
+
+    def _load_transcriber(self):
+        """Load Whisper in the background and report readiness to the UI."""
         try:
             # Explicit thread budget: leave 1-2 cores for capture/VAD/UI.
             cpu_threads = int(os.getenv("WHISPER_CPU_THREADS", "0") or 0)
@@ -162,7 +177,7 @@ class MeetingAgent:
             self._send_error(f"Whisper failed to load: {e}")
 
     def handle_ui_message(self, message):
-
+        """Handle a command received from the desktop UI."""
         msg_type = message.get("type")
 
         if msg_type in ("UI_CONNECTED", "LIST_DEVICES"):
@@ -180,12 +195,28 @@ class MeetingAgent:
             self.stop_capture()
             return
 
+        if msg_type == "TEST_AUDIO":
+            self.test_audio(message)
+            return
+
+        if msg_type == "SIGN_OUT":
+            self.stop_capture()
+            self.authenticated = False
+            self.username = None
+            self.cloud_status = "disconnected"
+            self.cloud_client.set_token(None)
+            self.ui_server.pending.clear()
+            self._send_to_ui({"type": "SIGNED_OUT"})
+            return
+
         if msg_type == "AUTH":
             self._handle_auth(message)
             return
 
         if msg_type == "HELP_ME":
-
+            if not self.authenticated:
+                self._send_to_ui({"type": "AUTH_REQUIRED"})
+                return
             if not self.cloud_client.meeting_id:
                 self._send_error("Start the meeting first.")
                 return
@@ -200,7 +231,8 @@ class MeetingAgent:
     def _flush_and_request_help(self):
         """Cut and flush open audio in the VAD segmenter on HELP_ME,
         wait for the worker to finish transcribing, then ask cloud for suggestions."""
-        if not self.cloud_client.meeting_id:
+        meeting_id = self.cloud_client.meeting_id
+        if not meeting_id:
             self._send_error("Start the meeting first.")
             return
 
@@ -212,7 +244,9 @@ class MeetingAgent:
         self._send_status("Thinking...")
 
         # If in VAD mode and capturing, cut and drain whatever speech is in flight
-        if SEGMENTATION_MODE == "vad" and getattr(self.capture, "capture_started", False):
+        if SEGMENTATION_MODE == "vad" and getattr(
+            self.capture, "capture_started", False
+        ):
             lock = getattr(self, "_segmenter_lock", None)
             if lock is None:
                 self._segmenter_lock = threading.Lock()
@@ -247,22 +281,27 @@ class MeetingAgent:
             if self.worker is not None and isinstance(self.worker, SegmentWorker):
                 drained = self.worker.drain(timeout=3.0)
                 if not drained:
-                    print("[help_me] Drain timeout; sending HELP_ME with available context.")
+                    print(
+                        "[help_me] Drain timeout; sending HELP_ME with available context."
+                    )
 
         print("Forwarding HELP ME to cloud...")
-        self.cloud_client.send_help_me()
+        self.cloud_client.send_help_me(meeting_id)
 
     def handle_cloud_message(self, message):
-
+        """Forward cloud status and results to the desktop UI."""
         msg_type = message.get("type")
 
         if msg_type == "CLOUD_STATUS":
             state = message.get("text", "disconnected")
             print(f"Cloud backend: {state}")
+            self.cloud_status = state
 
             if state == "unauthorized":
                 self.authenticated = False
                 self._send_to_ui({"type": "AUTH_REQUIRED"})
+            else:
+                self._send_to_ui(message)
             return
 
         if msg_type == "MEETING_STARTED":
@@ -273,7 +312,9 @@ class MeetingAgent:
             self._send_to_ui(message)
             return
 
-        if msg_type in ("SUGGESTION", "STATUS", "ERROR"):
+        if msg_type in ("SUGGESTION", "SUGGESTION_ERROR", "STATUS", "ERROR"):
+            if message.get("meeting_id") and message["meeting_id"] != self.cloud_client.meeting_id:
+                return
             if (
                 msg_type == "STATUS"
                 and not self.capture.capture_started
@@ -302,25 +343,29 @@ class MeetingAgent:
     # =================================================
 
     def _handle_auth(self, message):
-
+        """Process login, registration, and password-change requests."""
         action = message.get("action")
         username = str(message.get("username", "")).strip()
         password = str(message.get("password", ""))
 
         if action not in ("login", "register", "update_password"):
-            self._send_to_ui({
-                "type": "AUTH_RESULT",
-                "ok": False,
-                "error": "Unknown auth action.",
-            })
+            self._send_to_ui(
+                {
+                    "type": "AUTH_RESULT",
+                    "ok": False,
+                    "error": "Unknown auth action.",
+                }
+            )
             return
 
         if not username or not password:
-            self._send_to_ui({
-                "type": "AUTH_RESULT",
-                "ok": False,
-                "error": "Username and password are required.",
-            })
+            self._send_to_ui(
+                {
+                    "type": "AUTH_RESULT",
+                    "ok": False,
+                    "error": "Username and password are required.",
+                }
+            )
             return
 
         try:
@@ -331,39 +376,61 @@ class MeetingAgent:
             elif action == "update_password":
                 new_password = str(message.get("new_password", ""))
                 if not new_password:
-                    self._send_to_ui({
-                        "type": "AUTH_RESULT",
-                        "ok": False,
-                        "error": "New password is required.",
-                    })
+                    self._send_to_ui(
+                        {
+                            "type": "AUTH_RESULT",
+                            "ok": False,
+                            "error": "New password is required.",
+                        }
+                    )
                     return
                 auth_client.update_password(username, password, new_password)
-                self._send_to_ui({
-                    "type": "AUTH_RESULT",
-                    "ok": True,
-                    "action": "update_password",
-                })
+                self._send_to_ui(
+                    {
+                        "type": "AUTH_RESULT",
+                        "ok": True,
+                        "action": "update_password",
+                    }
+                )
                 return
 
         except auth_client.AuthError as e:
-            print(f"Auth failed: {e}")
-            self._send_to_ui({
-                "type": "AUTH_RESULT",
-                "ok": False,
-                "error": str(e),
-            })
+            print("Account request failed.")
+            self._send_to_ui(
+                {
+                    "type": "AUTH_RESULT",
+                    "ok": False,
+                    "error": str(e),
+                }
+            )
             return
 
         print(f"Signed in as {response.get('username', username)}.")
 
+        user_id = response["user_id"]
+        changed_user = self.user_id is not None and user_id != self.user_id
+        if changed_user:
+            self.stop_capture()
+            self.cloud_status = "disconnected"
+            try:
+                self.cloud_client.set_token(response["token"], discard_pending=True)
+            except TimeoutError:
+                self.authenticated = False
+                self._send_to_ui({"type": "AUTH_RESULT", "ok": False, "error": "Account switch timed out."})
+                return
+        self.user_id = user_id
+        self.username = response.get("username", username)
         self.authenticated = True
-        self.cloud_client.set_token(response.get("token"))
 
-        self._send_to_ui({
-            "type": "AUTH_RESULT",
-            "ok": True,
-            "username": response.get("username", username),
-        })
+        self._send_to_ui(
+            {
+                "type": "AUTH_RESULT",
+                "ok": True,
+                "username": self.username,
+            }
+        )
+        if not changed_user:
+            self.cloud_client.set_token(response["token"])
 
     # =================================================
     # UI
@@ -372,9 +439,7 @@ class MeetingAgent:
     def _send_to_ui(self, message):
         """Push a message to the desktop UI.
 
-        Before login, only auth-related messages are delivered; anything else
-        (Whisper status, device lists) is held in the UI server's queue so it
-        reaches the app once the user is signed in.
+        The renderer requests a fresh readiness and device snapshot after login.
         """
 
         if message.get("type") == "SUGGESTION":
@@ -384,24 +449,36 @@ class MeetingAgent:
         if not self.authenticated and message.get("type") not in (
             "AUTH_RESULT",
             "AUTH_REQUIRED",
+            "SIGNED_OUT",
         ):
-            self.ui_server.pending.append(json.dumps(message))
             return
 
         self.ui_server.send(message)
 
     def send_devices(self):
-
-        self._send_to_ui({
-            "type": "DEVICES",
-            "outputs": self.capture.serialize_output_devices(),
-            "microphones": self.capture.serialize_microphones(),
-            "capturing": self.capture.capture_started,
-            "whisper_ready": self.transcriber is not None,
-        })
+        """Send audio devices and readiness state to the desktop UI."""
+        self._send_to_ui(
+            {
+                "type": "DEVICES",
+                "username": self.username,
+                "outputs": self.capture.serialize_output_devices(),
+                "microphones": self.capture.serialize_microphones(),
+                "capturing": self.capture.capture_started and not self.capture.preview,
+                "testing_audio": self.capture.preview and self.capture.capture_started,
+                "started_at": self.capture_started_at,
+                "whisper_ready": self.transcriber is not None,
+                "cloud_connected": self.cloud_status == "connected",
+            }
+        )
 
     def start_capture(self, output_index, mic_index):
-
+        """Start capture and transcription with the selected devices."""
+        if not self.authenticated:
+            self._send_to_ui({"type": "AUTH_REQUIRED"})
+            return
+        if self.capture.preview:
+            self.capture.stop()
+            self._send_to_ui({"type": "AUDIO_TEST", "active": False})
         if self.capture.capture_started:
             self._send_error("Capture is already running.")
             return
@@ -431,70 +508,86 @@ class MeetingAgent:
 
             self._meeting_epoch = time.time()
 
+            meeting_id = str(uuid.uuid4())
             if self.worker is None:
                 if SEGMENTATION_MODE == "vad":
                     self.worker = SegmentWorker(
                         transcriber=transcriber,
-                        on_transcript=self.on_vad_transcript,
+                        on_transcript=lambda items, key: self.on_vad_transcript(items, key, meeting_id),
                     )
                 else:
                     self.worker = TranscriptionWorker(
                         transcriber=transcriber,
                         chunk_duration=CHUNK_DURATION,
                         overlap=OVERLAP,
-                        on_segments_ready=self.on_segments_ready,
+                        on_segments_ready=lambda items, number: self.on_segments_ready(
+                            items, number, meeting_id
+                        ),
                     )
                 self.worker.start()
 
-            self.capture.start(system_device, microphone_device)
+            with self._segmenter_lock:
+                self.capture.start(system_device, microphone_device)
+                self.capture_started_at = self._meeting_epoch
+                self.cloud_client.start_meeting(meeting_id)
 
             if SEGMENTATION_MODE == "vad":
                 self._vad_counts = {"YOU": 0, "OTHERS": 0}
                 self._vad_report_start = time.monotonic()
                 print("VAD frame mode: segments transcribed as they close.")
 
-            # One meeting id per Start/Stop press, so the cloud keeps this
-            # meeting separate from the previous one and can resume it
-            # after a reconnect.
-            self.cloud_client.start_meeting(str(uuid.uuid4()))
-
-            self._send_to_ui({
-                "type": "CAPTURE_STARTED",
-            })
+            self._send_to_ui(
+                {
+                    "type": "CAPTURE_STARTED",
+                    "started_at": self.capture_started_at,
+                }
+            )
             self._send_status("Listening")
             print("Audio capture started from UI.")
 
         except Exception as e:
+            self.capture.stop()
+            self.capture_started_at = None
+            with self._segmenter_lock:
+                self.segmenter = None
+            if self.worker is not None:
+                self.worker.stop()
+                self.worker = None
             print(f"Failed to start capture: {e}")
             self._send_error(str(e))
 
     def stop_capture(self):
-
+        """Stop capture, flush pending speech, and end the meeting."""
         if not self.capture.capture_started:
             return
+        if getattr(self.capture, "preview", False):
+            self.capture.stop()
+            self._send_to_ui({"type": "AUDIO_TEST", "active": False})
+            return
 
-        self.capture.stop()
-
-        if SEGMENTATION_MODE == "vad" and self.segmenter is not None:
+        if SEGMENTATION_MODE == "vad":
             lock = getattr(self, "_segmenter_lock", None)
             if lock is None:
                 self._segmenter_lock = threading.Lock()
                 lock = self._segmenter_lock
 
             with lock:
+                self.capture.stop(keep_frames=self.segmenter is not None)
                 if self.segmenter is not None:
-                    # The open segment will never see the silence that would
-                    # close it, so flush it now — otherwise the last words of the
-                    # meeting are never transcribed.
                     try:
-                        for segment in self.segmenter.flush():
-                            self._on_vad_segment(segment)
+                        while frames := self.capture.drain_frames(max_items=512):
+                            self._feed_vad_frames(frames)
+                        if self.segmenter is not None:
+                            for segment in self.segmenter.flush():
+                                self._on_vad_segment(segment)
                     except Exception as e:
                         print(f"VAD flush error: {e}")
 
                     # Fresh segmenter per capture session; the worker's queue is
                     # dropped with it.
                     self.segmenter = None
+        else:
+            self.capture.stop()
 
         # Stop the worker before ending the meeting so an in-flight
         # segment still lands inside it (pending backlog is discarded).
@@ -511,19 +604,14 @@ class MeetingAgent:
             self.worker = None
 
         self.cloud_client.end_meeting()
+        self.capture_started_at = None
 
         self._send_to_ui({"type": "CAPTURE_STOPPED"})
         self._send_status("Ready")
         print("Audio capture stopped from UI.")
 
     def _process_vad_frames(self):
-        """Phase 2: feed frames to the VAD segmenter and report cadence.
-
-        Finished segments are logged (Phase 0 stage `segment_ready`) and
-        submitted to the transcription worker (Phase 3).
-        """
-
-        frames = self.capture.drain_frames(max_items=512)
+        """Send captured frames to the VAD segmenter and report frame counts."""
 
         lock = getattr(self, "_segmenter_lock", None)
         if lock is None:
@@ -531,24 +619,8 @@ class MeetingAgent:
             lock = self._segmenter_lock
 
         with lock:
-            if self.segmenter is not None:
-                for frame in frames:
-                    try:
-                        closed = self.segmenter.add_frame(frame)
-                    except Exception as e:
-                        # Do not let a transient ONNX error kill the agent;
-                        # disable after repeated failures.
-                        self._vad_errors += 1
-                        print(f"VAD segmenter error: {e}")
-                        if self._vad_errors >= 5:
-                            self._send_error(f"VAD disabled: {e}")
-                            self.segmenter = None
-                        break
-
-                    self._vad_errors = 0
-
-                    for segment in closed:
-                        self._on_vad_segment(segment)
+            frames = self.capture.drain_frames(max_items=512)
+            self._feed_vad_frames(frames)
 
         for frame in frames:
             self._vad_counts[frame["channel"]] += 1
@@ -573,8 +645,26 @@ class MeetingAgent:
         self._vad_counts = {"YOU": 0, "OTHERS": 0}
         self._vad_report_start = now
 
+    def _feed_vad_frames(self, frames):
+        for frame in frames:
+            if self.segmenter is None:
+                break
+            try:
+                closed = self.segmenter.add_frame(frame)
+            except Exception as e:
+                self._vad_errors += 1
+                print(f"VAD segmenter error: {e}")
+                if self._vad_errors >= 5:
+                    self._send_error(f"VAD disabled: {e}")
+                    self.segmenter = None
+                break
+
+            self._vad_errors = 0
+            for segment in closed:
+                self._on_vad_segment(segment)
+
     def _on_vad_segment(self, segment):
-        """Phase 0 timing + hand a finished segment to the worker."""
+        """Timestamp a completed segment and queue it for transcription."""
 
         self._vad_segment_number += 1
         key = f"seg-{self._vad_segment_number}"
@@ -589,10 +679,7 @@ class MeetingAgent:
             channel=segment["channel"],
             duration_s=round(segment["duration"], 3),
         )
-        print(
-            f"[segment] {key} {segment['channel']} "
-            f"{segment['duration']:.2f}s"
-        )
+        print(f"[segment] {key} {segment['channel']} {segment['duration']:.2f}s")
 
         if self.worker is None:
             print(f"[segment] {key} dropped — no worker running.")
@@ -600,51 +687,80 @@ class MeetingAgent:
 
         self.worker.submit(segment, key)
 
-    def on_segments_ready(self, combined, chunk_number):
+    def on_segments_ready(self, combined, chunk_number, meeting_id):
+        """Send chunk-based transcript segments to the cloud."""
+        print(f"Sending {len(combined)} segments to cloud (chunk {chunk_number})...")
+        self.cloud_client.send_segments(combined, key=f"chunk-{chunk_number}", meeting_id=meeting_id)
+        self._preview_transcript(combined, meeting_id)
 
-        print(
-            f"Sending {len(combined)} segments to cloud "
-            f"(chunk {chunk_number})..."
-        )
-        self.cloud_client.send_segments(combined, key=f"chunk-{chunk_number}")
-
-    def on_vad_transcript(self, items, key):
+    def on_vad_transcript(self, items, key, meeting_id):
         """One VAD segment transcribed → send it to the cloud now."""
 
         print(f"Transcript {key}: {len(items)} line(s)")
         for item in items:
             print(f"  {item['speaker']}: {item['text']}")
 
-        self.cloud_client.send_segments(items, key=key)
+        self.cloud_client.send_segments(items, key=key, meeting_id=meeting_id)
+        self._preview_transcript(items, meeting_id)
+
+    def _preview_transcript(self, segments, meeting_id):
+        if meeting_id == self.cloud_client.meeting_id:
+            self._send_to_ui({"type": "TRANSCRIPT_PREVIEW", "segments": segments})
+
+    def _publish_audio_levels(self):
+        now = time.monotonic()
+        if self.authenticated and self.capture.capture_started and now >= self._next_level_update:
+            self._next_level_update = now + 0.12
+            self._send_to_ui({"type": "AUDIO_LEVELS", "levels": dict(self.capture.levels)})
+
+    def test_audio(self, message):
+        if not self.authenticated or self.cloud_client.meeting_id:
+            return
+        try:
+            if self.capture.preview:
+                self.capture.stop()
+            else:
+                output = self.capture.resolve_loopback(message.get("output_index"))
+                mic = self.capture.resolve_microphone(message.get("mic_index"))
+                self.capture.start(output, mic, preview=True)
+        except Exception as error:
+            self.capture.stop()
+            self._send_error(f"Could not test audio: {error}")
+        self._send_to_ui({"type": "AUDIO_TEST", "active": self.capture.preview})
 
     def _send_status(self, text):
-
-        self._send_to_ui({
-            "type": "STATUS",
-            "text": text,
-        })
+        """Send a status update to the desktop UI."""
+        self._send_to_ui(
+            {
+                "type": "STATUS",
+                "text": text,
+            }
+        )
 
     def _send_error(self, text):
-
-        self._send_to_ui({
-            "type": "ERROR",
-            "text": text,
-        })
+        """Send an error message to the desktop UI."""
+        self._send_to_ui(
+            {
+                "type": "ERROR",
+                "text": text,
+            }
+        )
 
     def shutdown(self):
-
+        """Stop background workers and close all agent services."""
         self._running = False
 
-        if self.worker is not None:
-            self.worker.stop()
-
-        self.cloud_client.stop()
-        self.capture.close()
-        TIMING.close()
+        try:
+            self.stop_capture()
+        finally:
+            self.cloud_client.stop()
+            self.capture.close()
+            TIMING.close()
         print("\nLocal agent stopped.")
 
 
 def main():
+    """Create and run the meeting agent."""
     MeetingAgent().start()
 
 

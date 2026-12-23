@@ -13,7 +13,7 @@ class MeetingContext:
         self.recent_seconds = recent_seconds
         self.max_summary_items = max_summary_items
 
-        self.segments = []
+        self.latest_end = 0.0
         self.recent_segments = deque()
         self.pending_summary = []
         self.summary = []
@@ -21,8 +21,8 @@ class MeetingContext:
     def add_segments(self, segments):
         with self.lock:
             for segment in segments:
-                self.segments.append(segment)
                 self.recent_segments.append(segment)
+                self.latest_end = max(self.latest_end, segment["end"])
 
             self._move_old_segments()
 
@@ -31,21 +31,20 @@ class MeetingContext:
         if not self.recent_segments:
             return
 
-        latest_time = self.recent_segments[-1]["end"]
-        cutoff = latest_time - self.recent_seconds
-
-        while (
-            self.recent_segments
-            and self.recent_segments[0]["end"] < cutoff
-        ):
-            old_segment = self.recent_segments.popleft()
-            self.pending_summary.append(old_segment)
+        cutoff = self.latest_end - self.recent_seconds
+        recent = deque()
+        for segment in sorted(self.recent_segments, key=lambda item: item["start"]):
+            if segment["end"] < cutoff:
+                self.pending_summary.append(segment)
+            else:
+                recent.append(segment)
+        self.recent_segments = recent
 
     def get_pending_summary(self):
         return list(self.pending_summary)
 
-    def clear_pending_summary(self):
-        self.pending_summary.clear()
+    def clear_pending_summary(self, count):
+        del self.pending_summary[:count]
 
     def add_summary_item(self, text):
 
@@ -70,6 +69,7 @@ class MeetingContext:
                 "summary": list(self.summary),
                 "recent_segments": list(self.recent_segments),
                 "pending_summary": list(self.pending_summary),
+                "latest_end": self.latest_end,
             }
 
     def restore(self, data):
@@ -83,6 +83,11 @@ class MeetingContext:
             self.pending_summary = list(
                 data.get("pending_summary", [])
             )
+            self.latest_end = data.get("latest_end")
+            if self.latest_end is None:
+                self.latest_end = max(
+                    (segment["end"] for segment in self.recent_segments), default=0.0
+                )
 
     def build_context(self):
         with self.lock:

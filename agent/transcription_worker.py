@@ -7,7 +7,6 @@ from timing_log import TIMING
 
 
 class TranscriptionWorker:
-
     def __init__(
         self,
         transcriber,
@@ -15,7 +14,7 @@ class TranscriptionWorker:
         overlap,
         on_segments_ready,
     ):
-
+        """Set up chunk transcription and overlap-deduplication state."""
         self.transcriber = transcriber
         self.chunk_duration = chunk_duration
         self.overlap = overlap
@@ -29,7 +28,7 @@ class TranscriptionWorker:
         self.previous_others_segments = []
 
     def start(self):
-
+        """Start the background chunk-processing thread."""
         self.thread = threading.Thread(
             target=self._run,
             name="TranscriptionWorker",
@@ -38,12 +37,14 @@ class TranscriptionWorker:
         self.thread.start()
 
     def submit(self, system_file, mic_file, chunk_number):
-
-        self.queue.put({
-            "system_file": system_file,
-            "mic_file": mic_file,
-            "chunk_number": chunk_number,
-        })
+        """Queue a pair of audio files for transcription."""
+        self.queue.put(
+            {
+                "system_file": system_file,
+                "mic_file": mic_file,
+                "chunk_number": chunk_number,
+            }
+        )
 
     def stop(self, join_timeout=60.0):
         """Stop the worker.
@@ -63,14 +64,12 @@ class TranscriptionWorker:
             if self.thread.is_alive():
                 print(
                     f"[chunk-worker] still transcribing after "
-                    f"{join_timeout:.0f}s — it may send after the "
-                    f"meeting ended."
+                    f"{join_timeout:.0f}s — the last transcript may be discarded."
                 )
 
     def _run(self):
-
+        """Process queued chunks until the worker is stopped."""
         while not self.stop_event.is_set():
-
             item = self.queue.get()
 
             if item is None:
@@ -84,7 +83,7 @@ class TranscriptionWorker:
                 self.queue.task_done()
 
     def _process_chunk(self, item):
-
+        """Transcribe, deduplicate, and combine one audio chunk."""
         system_file = item["system_file"]
         mic_file = item["mic_file"]
         chunk_number = item["chunk_number"]
@@ -151,20 +150,24 @@ class TranscriptionWorker:
         combined = []
 
         for segment in you_segments:
-            combined.append({
-                "speaker": "YOU",
-                "start": segment["start"],
-                "end": segment["end"],
-                "text": segment["text"].strip(),
-            })
+            combined.append(
+                {
+                    "speaker": "YOU",
+                    "start": segment["start"],
+                    "end": segment["end"],
+                    "text": segment["text"].strip(),
+                }
+            )
 
         for segment in others_segments:
-            combined.append({
-                "speaker": "OTHERS",
-                "start": segment["start"],
-                "end": segment["end"],
-                "text": segment["text"].strip(),
-            })
+            combined.append(
+                {
+                    "speaker": "OTHERS",
+                    "start": segment["start"],
+                    "end": segment["end"],
+                    "text": segment["text"].strip(),
+                }
+            )
 
         combined.sort(key=lambda x: x["start"])
 

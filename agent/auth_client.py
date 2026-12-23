@@ -78,9 +78,12 @@ def register(username: str, password: str) -> dict:
 
 def update_password(username: str, old_password: str, new_password: str) -> dict:
     """Change the user's password."""
-    
-    return _post("/auth/update-password", {
-        "username": username, 
-        "old_password": old_password, 
-        "new_password": new_password
-    })
+
+    return _post(
+        "/auth/update-password",
+        {
+            "username": username,
+            "old_password": old_password,
+            "new_password": new_password,
+        },
+    )

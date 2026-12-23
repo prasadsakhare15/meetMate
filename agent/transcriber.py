@@ -2,7 +2,6 @@ from faster_whisper import WhisperModel
 
 
 class Transcriber:
-
     def __init__(
         self,
         model_size="small",
@@ -10,11 +9,8 @@ class Transcriber:
         compute_type="int8",
         cpu_threads=0,
     ):
-
-        print(
-            f"\nLoading Whisper model: "
-            f"{model_size}"
-        )
+        """Load the configured Whisper model."""
+        print(f"\nLoading Whisper model: {model_size}")
 
         self.model = WhisperModel(
             model_size,
@@ -35,9 +31,8 @@ class Transcriber:
     ):
         """Transcribe a file path or a 16 kHz float32 mono array.
 
-        The defaults reproduce the original chunk-path behaviour exactly;
-        the Phase 3 segment worker passes tuned values instead
-        (beam_size=1, condition_on_previous_text=False, prompt).
+        The defaults support chunk transcription. The VAD worker can pass
+        different beam, context, and prompt settings.
         """
 
         segments, info = self.model.transcribe(
@@ -51,16 +46,11 @@ class Transcriber:
         results = []
 
         for segment in segments:
-
             text = segment.text.strip()
 
             if not text:
                 continue
 
-            results.append({
-                "start": segment.start,
-                "end": segment.end,
-                "text": text
-            })
+            results.append({"start": segment.start, "end": segment.end, "text": text})
 
         return results

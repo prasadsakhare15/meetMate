@@ -1,725 +1,388 @@
-const windowElement =
-    document.querySelector(".window");
+﻿const api = window.meetingAssistant;
+const el = (id) => document.getElementById(id);
+const windowElement = document.querySelector(".window");
+const output = el("output-select");
+const mic = el("mic-select");
+const captureButton = el("capture-btn");
+const helpButton = el("helpButton");
+const retryButton = el("retry-btn");
+const login = el("login-overlay");
+const username = el("login-username");
+const password = el("login-password");
+const newPassword = el("login-new-password");
 
-const content =
-    document.getElementById("content");
-
-const footer =
-    document.getElementById("footer");
-
-const question =
-    document.getElementById("question");
-
-const answer =
-    document.getElementById("answer");
-
-const followup =
-    document.getElementById("followup");
-
-const keypoint =
-    document.getElementById("keypoint");
-
-const status =
-    document.getElementById("status");
-
-const statusDot =
-    document.getElementById("status-dot");
-
-const collapseBtn =
-    document.getElementById("collapse-btn");
-
-const closeBtn =
-    document.getElementById("close-btn");
-
-const copyBtn =
-    document.getElementById("copy-btn");
-
-const regenerateBtn =
-    document.getElementById(
-        "regenerate-btn"
-    );
-
-const helpButton =
-    document.getElementById("helpButton");
-
-const outputSelect =
-    document.getElementById("output-select");
-
-const micSelect =
-    document.getElementById("mic-select");
-
-const captureBtn =
-    document.getElementById("capture-btn");
-
-const loginOverlay =
-    document.getElementById("login-overlay");
-
-const loginUsername =
-    document.getElementById("login-username");
-
-const loginPassword =
-    document.getElementById("login-password");
-
-const loginNewPassword =
-    document.getElementById("login-new-password");
-
-const newPasswordContainer =
-    document.getElementById("new-password-container");
-
-const labelPassword =
-    document.getElementById("label-password");
-
-const loginError =
-    document.getElementById("login-error");
-
-const loginBtn =
-    document.getElementById("login-btn");
-
-const registerBtn =
-    document.getElementById("register-btn");
-
-const showChangePasswordBtn =
-    document.getElementById("show-change-password-btn");
-
-let isThinking = false;
-let isCapturing = false;
-let isConnected = false;
+let localConnected = false;
+let cloudConnected = false;
 let whisperReady = false;
-let isAuthenticated = false;
-let isAuthPending = false;
+let account = "";
+let authPending = false;
+let authMode = "login";
+let capturing = false;
+let testingAudio = false;
+let capturePending = false;
+let audioPending = false;
+let startedAt = null;
+let thinking = false;
+let suggestionState = "idle";
+let reply = "";
+let transcript = [];
 
-
-// ========================================
-// BACKEND STATUS
-// ========================================
-
-window.meetingAssistant.onBackendStatus(
-    (state) => {
-
-        isConnected = state === "connected";
-
-        if (state !== "connected") {
-            isCapturing = false;
-            updateCaptureButton();
-            setActionsEnabled(false);
-
-            if (!isThinking && isAuthenticated) {
-                setAppStatus("Disconnected", "disconnected");
-            }
-            return;
-        }
-
-        if (isThinking) {
-            return;
-        }
-
-        if (!isAuthenticated) {
-            setAppStatus("Sign in to continue");
-            updateCaptureButton();
-            return;
-        }
-
-        setAppStatus("LIVE", "connected");
-        updateCaptureButton();
-        window.meetingAssistant.sendToAgent({
-            type: "LIST_DEVICES"
-        });
-    }
-);
-
-
-// ========================================
-// BACKEND MESSAGE
-// ========================================
-
-window.meetingAssistant.onMessage(
-    (message) => {
-
-        console.log(
-            "Backend message:",
-            message
-        );
-
-        if (message.type === "DEVICES") {
-            whisperReady = Boolean(message.whisper_ready);
-            fillDeviceSelect(outputSelect, message.outputs || []);
-            fillDeviceSelect(micSelect, message.microphones || []);
-            isCapturing = Boolean(message.capturing);
-            updateCaptureButton();
-            setActionsEnabled(isCapturing && !isThinking);
-        }
-
-        if (message.type === "CAPTURE_STARTED") {
-            isCapturing = true;
-            updateCaptureButton();
-            setActionsEnabled(!isThinking);
-        }
-
-        if (message.type === "CAPTURE_STOPPED") {
-            isCapturing = false;
-            updateCaptureButton();
-            setActionsEnabled(false);
-        }
-
-        if (message.type === "SUGGESTION") {
-            // Phase 0 timing: epoch ms so this line can be compared with
-            // the agent's [timing] logs (same machine clock).
-            console.log("[timing] ui_shown", Date.now(), new Date().toISOString());
-            expandWindow();
-            updateSuggestion(message);
-        }
-
-        if (message.type === "MEETING_STARTED") {
-
-            if (message.resumed) {
-                setAppStatus("Reconnected", "connected");
-            }
-
-            return;
-        }
-
-        if (message.type === "AUTH_RESULT") {
-            handleAuthResult(message);
-            return;
-        }
-
-        if (message.type === "AUTH_REQUIRED") {
-            handleAuthRequired();
-            return;
-        }
-
-        if (message.type === "STATUS") {
-            handleStatus(message.text);
-        }
-
-        if (message.type === "ERROR") {
-            handleStatus("ERROR");
-        }
-
-        if (
-            message.type ===
-            "QUESTION"
-        ) {
-
-            setText(
-                question,
-                message.text
-            );
-        }
-    }
-);
-
-
-// ========================================
-// STATUS HANDLING
-// ========================================
-
-function handleStatus(text) {
-
-    const normalized = (text || "").toUpperCase();
-
-    if (normalized === "THINKING...") {
-        isThinking = true;
-        setAppStatus("Thinking...", "thinking");
-        setActionsEnabled(false);
-        return;
-    }
-
-    if (normalized === "LISTENING") {
-        isThinking = false;
-        setAppStatus("Listening", "connected");
-        setActionsEnabled(isCapturing);
-        return;
-    }
-
-    if (normalized === "ERROR") {
-        isThinking = false;
-        setAppStatus("Error", "error");
-        setActionsEnabled(isCapturing);
-        return;
-    }
-
-    setAppStatus(text, "connected");
+function showError(message = "") {
+  el("operation-error").textContent = message;
+  el("operation-error").hidden = !message;
 }
 
-
-// ========================================
-// AUTHENTICATION
-// ========================================
-
-function showLogin() {
-
-    loginOverlay.classList.add("visible");
-
-    loginPassword.value = "";
-    if (loginNewPassword) loginNewPassword.value = "";
-    showLoginError("");
-    setChangePasswordMode(false);
-
-    setTimeout(() => loginUsername.focus(), 50);
+function hasDevices() {
+  return output.value !== "" && mic.value !== "";
 }
 
-
-function hideLogin() {
-    loginOverlay.classList.remove("visible");
-    setChangePasswordMode(false);
+function canAsk() {
+  return Boolean(localConnected && cloudConnected && account && capturing && !thinking && !capturePending);
 }
 
+function renderControls() {
+  const signedIn = Boolean(account);
+  const ready = localConnected && signedIn;
+  const status = !localConnected ? "Agent disconnected"
+    : !signedIn ? "Sign in to continue"
+    : !cloudConnected ? "Cloud disconnected"
+    : thinking ? "Thinking…"
+    : capturePending ? (capturing ? "Stopping…" : "Starting…")
+    : capturing ? "Listening"
+    : !whisperReady ? "Loading Whisper…"
+    : "LIVE · Ready";
 
-function showLoginError(text) {
-    loginError.textContent = text || "";
+  el("status").textContent = status;
+  el("status-dot").className = cloudConnected ? (thinking ? "thinking" : "connected") : "";
+  el("recording").hidden = !capturing;
+  el("account-panel").hidden = !signedIn;
+  el("account-username").textContent = account;
+  captureButton.textContent = capturePending ? (capturing ? "Stopping…" : "Starting…")
+    : capturing ? "Stop meeting" : "Start meeting";
+  captureButton.classList.toggle("running", capturing);
+  captureButton.disabled = !ready || capturePending || (!capturing && (!whisperReady || !hasDevices()));
+  el("compact-stop").hidden = !capturing || !windowElement.classList.contains("collapsed");
+  el("compact-stop").disabled = captureButton.disabled;
+  output.disabled = mic.disabled = capturing || testingAudio || capturePending || audioPending;
+  el("test-audio").textContent = testingAudio ? "Stop audio test" : "Test audio";
+  el("test-audio").disabled = !ready || capturing || capturePending || audioPending || !hasDevices();
+  helpButton.disabled = !canAsk();
+  retryButton.disabled = !canAsk();
+  login.hidden = signedIn && authMode !== "update_password";
+  el("sign-out").disabled = !ready || authPending;
+  el("account-password").disabled = !ready;
+  renderAuthControls();
+  updateElapsed();
 }
 
-
-function setAuthPending(pending) {
-
-    loginBtn.disabled = pending;
-    registerBtn.disabled = pending;
-
-    loginBtn.textContent = pending
-        ? "Signing in..."
-        : "Sign in";
+function updateElapsed() {
+  if (startedAt == null) {
+    el("elapsed").textContent = "00:00";
+    return;
+  }
+  el("elapsed").textContent = formatTime(Math.max(0, (Date.now() - startedAt) / 1000));
 }
 
+function formatTime(seconds) {
+  const whole = Math.floor(seconds);
+  const minutes = Math.floor(whole / 60);
+  const pad = (value) => String(value).padStart(2, "0");
+  return minutes >= 60
+    ? [Math.floor(minutes / 60), minutes % 60, whole % 60].map(pad).join(":")
+    : [minutes, whole % 60].map(pad).join(":");
+}
+
+function setLevels({ YOU = 0, OTHERS = 0 } = {}) {
+  el("you-level").value = Math.sqrt(YOU);
+  el("others-level").value = Math.sqrt(OTHERS);
+}
+
+function fillDevices(select, devices) {
+  const previous = select.value;
+  select.replaceChildren(...devices.map((device) => new Option(device.name, String(device.index))));
+  if (!devices.length) select.add(new Option("No devices found", ""));
+  if (devices.some((device) => String(device.index) === previous)) select.value = previous;
+}
+
+function renderTranscript() {
+  const list = el("transcript");
+  list.hidden = transcript.length === 0;
+  el("transcript-empty").hidden = !list.hidden;
+  list.replaceChildren(...transcript.map((segment) => {
+    const item = document.createElement("li");
+    const label = document.createElement("span");
+    label.textContent = `${formatTime(segment.start)} · ${segment.speaker === "YOU" ? "You" : "Others"}`;
+    const text = document.createElement("p");
+    text.textContent = segment.text;
+    item.append(label, text);
+    return item;
+  }));
+}
+
+function setSuggestion(state, data = {}) {
+  suggestionState = state;
+  reply = state === "reply" ? (data.answer || "").trim() : "";
+  el("answer").textContent = reply;
+  el("answer").hidden = !reply;
+  el("copy-btn").hidden = !reply;
+  el("copy-btn").textContent = "Copy reply";
+  const summary = {
+    idle: "Start a meeting to get suggestions.",
+    listening: "Listening for a question…",
+    thinking: "Generating a suggestion…",
+    no_question: "No question detected.",
+    error: "Couldn’t generate a suggestion.",
+    offline: "Suggestions will be available after reconnecting.",
+    reply: reply ? "" : "No suggested reply was available.",
+  }[state];
+  el("suggestion-status").textContent = summary;
+  el("suggestion-status").hidden = !summary;
+  retryButton.hidden = state !== "error";
+
+  const details = {
+    question: state === "reply" ? data.question : "",
+    followup: state === "reply" ? data.follow_up : "",
+    keypoint: ["reply", "no_question"].includes(state) ? data.key_point : "",
+  };
+  el("suggestion-details").hidden = !Object.values(details).some(Boolean);
+  for (const [id, value] of Object.entries(details)) {
+    el(id).textContent = value || "";
+    el(`${id}-row`).hidden = !value;
+  }
+}
+
+function setCollapsed(collapsed) {
+  windowElement.classList.toggle("collapsed", collapsed);
+  el("collapse-btn").textContent = collapsed ? "+" : "−";
+  el("collapse-btn").title = collapsed ? "Expand" : "Collapse";
+  el("collapse-btn").setAttribute("aria-label", el("collapse-btn").title);
+  api.toggleCollapse(collapsed);
+  renderControls();
+}
+
+function requestHelp() {
+  if (!canAsk()) return;
+  setCollapsed(false);
+  thinking = true;
+  setSuggestion("thinking");
+  renderControls();
+  api.requestHelp();
+}
+
+function toggleCapture() {
+  if (captureButton.disabled) return;
+  capturePending = true;
+  showError();
+  api.sendToAgent(capturing ? { type: "STOP_CAPTURE" } : {
+    type: "START_CAPTURE",
+    output_index: Number(output.value),
+    mic_index: Number(mic.value),
+  });
+  renderControls();
+}
+
+function renderAuthControls() {
+  const changing = authMode === "update_password";
+  el("login-title").textContent = changing ? "Change password" : "Sign in to Meeting Copilot";
+  el("new-password-container").style.display = changing ? "block" : "none";
+  el("label-password").textContent = changing ? "Current password" : "Password";
+  el("login-btn").textContent = authPending ? "Working…" : changing ? "Update password" : "Sign in";
+  el("show-change-password-btn").textContent = changing ? "Cancel" : "Change password";
+  el("register-btn").hidden = changing;
+  el("login-btn").disabled = el("register-btn").disabled = !localConnected || authPending;
+  el("show-change-password-btn").disabled = authPending;
+}
+
+function openAuth(mode) {
+  authMode = mode;
+  authPending = false;
+  username.value = account || username.value;
+  username.readOnly = Boolean(account);
+  password.value = newPassword.value = "";
+  el("login-error").textContent = "";
+  renderControls();
+  if (!login.hidden) (account ? password : username).focus();
+}
 
 function submitAuth(action) {
-
-    if (isAuthPending) {
-        return;
-    }
-
-    const username = loginUsername.value.trim();
-    const password = loginPassword.value;
-
-    if (!username || !password) {
-        showLoginError("Enter a username and password.");
-        return;
-    }
-    
-    let newPassword = undefined;
-    if (action === "update_password") {
-        newPassword = loginNewPassword.value;
-        if (!newPassword) {
-            showLoginError("Enter your new password.");
-            return;
-        }
-    }
-
-    isAuthPending = true;
-    setAuthPending(true);
-    showLoginError("");
-
-    window.meetingAssistant.sendToAgent({
-        type: "AUTH",
-        action: action,
-        username: username,
-        password: password,
-        new_password: newPassword
-    });
+  if (!localConnected || authPending) return;
+  if (!username.value.trim() || !password.value || (action === "update_password" && !newPassword.value)) {
+    el("login-error").textContent = "Fill in the required fields.";
+    return;
+  }
+  authPending = true;
+  el("login-error").textContent = "";
+  api.sendToAgent({ type: "AUTH", action, username: username.value.trim(), password: password.value, new_password: newPassword.value });
+  renderControls();
 }
 
-
-function handleAuthResult(message) {
-
-    isAuthPending = false;
-    setAuthPending(false);
-
-    if (!message.ok) {
-        showLoginError(message.error || "Sign in failed.");
-        return;
-    }
-
-    if (message.action === "update_password") {
-        showLoginError("Password updated successfully.");
-        loginError.style.color = "#4ade80"; // green
-        setTimeout(() => {
-            loginError.style.color = "";
-            setChangePasswordMode(false);
-        }, 2000);
-        return;
-    }
-
-    isAuthenticated = true;
-    hideLogin();
-
-    if (isConnected) {
-        setAppStatus("LIVE", "connected");
-        updateCaptureButton();
-        window.meetingAssistant.sendToAgent({
-            type: "LIST_DEVICES"
-        });
-    } else {
-        setAppStatus("Signed in");
-    }
-}
-
-
-function handleAuthRequired() {
-
-    isAuthenticated = false;
-    isCapturing = false;
-
-    updateCaptureButton();
-    setActionsEnabled(false);
-    showLogin();
-
-    if (!isThinking) {
-        setAppStatus("Sign in to continue");
-    }
-}
-
-
-function setAppStatus(text, dotState) {
-
-    status.textContent = text;
-
-    statusDot.classList.remove(
-        "connected",
-        "thinking",
-        "error"
-    );
-
-    if (dotState) {
-        statusDot.classList.add(dotState);
-    }
-}
-
-
-function setActionsEnabled(enabled) {
-
-    helpButton.disabled = !enabled;
-    regenerateBtn.disabled = !enabled;
-
-    helpButton.classList.toggle(
-        "disabled",
-        !enabled
-    );
-
-    regenerateBtn.classList.toggle(
-        "disabled",
-        !enabled
-    );
-}
-
-
-function fillDeviceSelect(select, devices) {
-
-    const previous = select.value;
-
-    select.innerHTML = "";
-
-    if (!devices.length) {
-        const option = document.createElement("option");
-        option.value = "";
-        option.textContent = "No devices found";
-        select.appendChild(option);
-        return;
-    }
-
-    devices.forEach((device) => {
-        const option = document.createElement("option");
-        option.value = String(device.index);
-        option.textContent = device.name;
-        select.appendChild(option);
-    });
-
-    if (
-        previous &&
-        [...select.options].some((option) => option.value === previous)
-    ) {
-        select.value = previous;
-    }
-}
-
-
-function updateCaptureButton() {
-
-    captureBtn.disabled = !isConnected || !isAuthenticated;
-
-    if (isCapturing) {
-        captureBtn.textContent = "Stop meeting";
-        captureBtn.classList.add("running");
-        outputSelect.disabled = true;
-        micSelect.disabled = true;
-        return;
-    }
-
-    captureBtn.textContent = whisperReady
-        ? "Start meeting"
-        : "Start when ready";
-    captureBtn.classList.remove("running");
-    outputSelect.disabled = false;
-    micSelect.disabled = false;
-}
-
-
-// ========================================
-// UPDATE SUGGESTION
-// ========================================
-
-function updateSuggestion(data) {
-
-    const questionText = data.question || "";
-    const answerText = data.answer || "";
-    const followupText = data.follow_up || "";
-    const keypointText = data.key_point || "";
-
-    setText(question, questionText);
-    setText(
-        answer,
-        answerText || (
-            data.question_detected === false
-                ? "No question needs a response right now."
-                : ""
-        )
-    );
-    setText(followup, followupText);
-    setText(keypoint, keypointText);
-}
-
-
-function expandWindow() {
-
-    if (!windowElement.classList.contains("collapsed")) {
-        return;
-    }
-
-    windowElement.classList.remove("collapsed");
-    collapseBtn.textContent = "−";
-    window.meetingAssistant.toggleCollapse(false);
-}
-
-
-// ========================================
-// SET TEXT
-// ========================================
-
-function setText(element, text) {
-
-    if (!text) {
-
-        element.textContent = "—";
-
-        element.classList.add(
-            "empty"
-        );
-
-        return;
-    }
-
-    element.textContent = text;
-
-    element.classList.remove(
-        "empty"
-    );
-}
-
-
-// ========================================
-// COLLAPSE
-// ========================================
-
-collapseBtn.addEventListener(
-    "click",
-    () => {
-
-        windowElement.classList.toggle(
-            "collapsed"
-        );
-
-        const isCollapsed =
-            windowElement.classList.contains(
-                "collapsed"
-            );
-
-        collapseBtn.textContent =
-            isCollapsed
-                ? "+"
-                : "−";
-
-        window.meetingAssistant.toggleCollapse(
-            isCollapsed
-        );
-    }
-);
-
-
-// ========================================
-// COPY ANSWER
-// ========================================
-
-copyBtn.addEventListener(
-    "click",
-    async () => {
-
-        const text =
-            answer.textContent;
-
-        if (
-            !text ||
-            text === "—"
-        ) {
-            return;
-        }
-
-        await navigator.clipboard.writeText(
-            text
-        );
-
-        copyBtn.textContent =
-            "Copied";
-
-        setTimeout(
-            () => {
-
-                copyBtn.textContent =
-                    "Copy";
-
-            },
-            1200
-        );
-    }
-);
-
-
-// ========================================
-// REGENERATE
-// ========================================
-
-regenerateBtn.addEventListener(
-    "click",
-    () => {
-
-        if (regenerateBtn.disabled) {
-            return;
-        }
-
-        window.meetingAssistant
-            .requestRegenerate();
-    }
-);
-
-
-// ========================================
-// CLOSE
-// ========================================
-
-closeBtn.addEventListener(
-    "click",
-    () => {
-
-        window.meetingAssistant
-            .closeWindow();
-    }
-);
-
-
-// ========================================
-// HOTKEY
-// ========================================
-
-window.meetingAssistant.onHotkey(
-    () => {
-
-        if (
-            windowElement.classList.contains(
-                "collapsed"
-            )
-        ) {
-            windowElement.classList.remove(
-                "collapsed"
-            );
-
-            collapseBtn.textContent = "−";
-
-            window.meetingAssistant.toggleCollapse(
-                false
-            );
-        }
-    }
-);
-
-helpButton.addEventListener(
-    "click",
-    () => {
-
-        if (helpButton.disabled) {
-            return;
-        }
-
-        window.meetingAssistant.requestHelp();
-
-    }
-);
-
-captureBtn.addEventListener(
-    "click",
-    () => {
-
-        if (!isConnected || !isAuthenticated || captureBtn.disabled) {
-            return;
-        }
-
-        if (isCapturing) {
-            window.meetingAssistant.sendToAgent({
-                type: "STOP_CAPTURE"
-            });
-            return;
-        }
-
-        window.meetingAssistant.sendToAgent({
-            type: "START_CAPTURE",
-            output_index: Number(outputSelect.value),
-            mic_index: Number(micSelect.value)
-        });
-    }
-);
-
-let isChangePasswordMode = false;
-
-function setChangePasswordMode(active) {
-    isChangePasswordMode = active;
-    if (active) {
-        newPasswordContainer.style.display = "block";
-        labelPassword.textContent = "Current Password";
-        loginBtn.textContent = "Update password";
-        showChangePasswordBtn.textContent = "Cancel";
-        registerBtn.style.display = "none";
-    } else {
-        newPasswordContainer.style.display = "none";
-        labelPassword.textContent = "Password";
-        loginBtn.textContent = "Sign in";
-        showChangePasswordBtn.textContent = "Change password";
-        registerBtn.style.display = "block";
-        if (loginNewPassword) loginNewPassword.value = "";
-    }
-}
-
-showChangePasswordBtn.addEventListener("click", () => {
-    setChangePasswordMode(!isChangePasswordMode);
-    showLoginError("");
+api.onBackendStatus((state) => {
+  localConnected = state === "connected";
+  if (localConnected) {
+    api.sendToAgent({ type: "LIST_DEVICES" });
+  } else {
+    cloudConnected = thinking = capturePending = audioPending = authPending = false;
+    setLevels();
+    if (suggestionState === "thinking") setSuggestion("offline");
+  }
+  renderControls();
 });
 
-loginBtn.addEventListener(
-    "click",
-    () => submitAuth(isChangePasswordMode ? "update_password" : "login")
-);
-
-registerBtn.addEventListener(
-    "click",
-    () => submitAuth("register")
-);
-
-[loginUsername, loginPassword, loginNewPassword].forEach((input) => {
-    if (input) {
-        input.addEventListener("keydown", (event) => {
-            if (event.key === "Enter") {
-                submitAuth(isChangePasswordMode ? "update_password" : "login");
-            }
-        });
-    }
+api.onMessage((message) => {
+  switch (message.type) {
+    case "AUTH_RESULT":
+      authPending = false;
+      if (!message.ok) {
+        el("login-error").textContent = message.error || "Account request failed.";
+      } else if (message.action === "update_password") {
+        password.value = newPassword.value = "";
+        if (account) openAuth("login");
+        el("login-error").textContent = "Password updated.";
+        if (account) {
+          const notice = el("account-notice");
+          notice.textContent = "Password updated.";
+          notice.hidden = false;
+        } else {
+          authMode = "login";
+        }
+      } else {
+        account = message.username;
+        openAuth("login");
+        api.sendToAgent({ type: "LIST_DEVICES" });
+      }
+      break;
+    case "SIGNED_OUT":
+    case "AUTH_REQUIRED":
+      account = "";
+      capturing = testingAudio = cloudConnected = thinking = capturePending = audioPending = false;
+      startedAt = null;
+      transcript = [];
+      renderTranscript();
+      setSuggestion("idle");
+      setLevels();
+      el("account-notice").hidden = true;
+      setCollapsed(false);
+      openAuth("login");
+      break;
+    case "DEVICES":
+      if (message.username) account = message.username;
+      whisperReady = Boolean(message.whisper_ready);
+      cloudConnected = Boolean(message.cloud_connected);
+      capturing = Boolean(message.capturing);
+      testingAudio = Boolean(message.testing_audio);
+      startedAt = message.started_at ? message.started_at * 1000 : null;
+      fillDevices(output, message.outputs || []);
+      fillDevices(mic, message.microphones || []);
+      break;
+    case "CLOUD_STATUS":
+      cloudConnected = message.text === "connected";
+      if (!cloudConnected) {
+        thinking = false;
+        if (capturing && ["listening", "thinking"].includes(suggestionState)) setSuggestion("offline");
+      } else if (suggestionState === "offline") {
+        setSuggestion(capturing ? "listening" : "idle");
+      }
+      break;
+    case "CAPTURE_STARTED":
+      capturing = true;
+      capturePending = false;
+      startedAt = message.started_at * 1000;
+      transcript = [];
+      renderTranscript();
+      setSuggestion(cloudConnected ? "listening" : "offline");
+      el("setup-panel").open = false;
+      break;
+    case "CAPTURE_STOPPED":
+      capturing = capturePending = thinking = false;
+      startedAt = null;
+      setLevels();
+      if (["thinking", "listening", "offline"].includes(suggestionState)) setSuggestion("idle");
+      break;
+    case "AUDIO_TEST":
+      testingAudio = Boolean(message.active);
+      audioPending = false;
+      if (!testingAudio) setLevels();
+      break;
+    case "AUDIO_LEVELS":
+      if (localConnected && (capturing || testingAudio)) setLevels(message.levels);
+      return;
+    case "TRANSCRIPT_PREVIEW":
+      if (capturing) {
+        transcript = [...transcript, ...message.segments].sort((a, b) => a.start - b.start).slice(-12);
+        renderTranscript();
+      }
+      return;
+    case "STATUS":
+      if (message.text?.toUpperCase() === "THINKING..." && capturing && !capturePending) {
+        thinking = true;
+        setSuggestion("thinking");
+      } else if (message.text?.toUpperCase() === "LISTENING") {
+        thinking = false;
+        if (suggestionState === "thinking") setSuggestion("listening");
+      }
+      break;
+    case "SUGGESTION":
+      if (!capturing || capturePending) return;
+      console.debug("[suggestion] confidence:", message.confidence);
+      console.log("[timing] ui_shown", Date.now(), new Date().toISOString());
+      thinking = false;
+      setSuggestion(message.question_detected === false ? "no_question" : "reply", message);
+      if (suggestionState === "reply") setCollapsed(false);
+      break;
+    case "SUGGESTION_ERROR":
+      if (!capturing || capturePending) return;
+      thinking = false;
+      setSuggestion("error");
+      setCollapsed(false);
+      break;
+    case "ERROR":
+      showError(message.text || "An operation failed.");
+      capturePending = audioPending = thinking = false;
+      if (suggestionState === "thinking") setSuggestion("error");
+      break;
+    default:
+      return;
+  }
+  renderControls();
 });
 
-setActionsEnabled(false);
-updateCaptureButton();
-showLogin();
+el("collapse-btn").onclick = () => setCollapsed(!windowElement.classList.contains("collapsed"));
+el("close-btn").onclick = () => api.closeWindow();
+captureButton.onclick = el("compact-stop").onclick = toggleCapture;
+helpButton.onclick = retryButton.onclick = requestHelp;
+api.onHotkey(requestHelp);
+
+el("copy-btn").onclick = async () => {
+  if (!reply) return;
+  try {
+    await navigator.clipboard.writeText(reply);
+    el("copy-btn").textContent = "Copied";
+  } catch {
+    showError("Couldn’t copy the reply.");
+  }
+};
+
+el("test-audio").onclick = () => {
+  audioPending = true;
+  showError();
+  renderControls();
+  api.sendToAgent({ type: "TEST_AUDIO", output_index: Number(output.value), mic_index: Number(mic.value) });
+};
+
+el("login-btn").onclick = () => submitAuth(authMode);
+el("register-btn").onclick = () => submitAuth("register");
+el("account-password").onclick = () => openAuth("update_password");
+el("sign-out").onclick = () => {
+  authPending = true;
+  renderControls();
+  api.sendToAgent({ type: "SIGN_OUT" });
+};
+el("show-change-password-btn").onclick = () => openAuth(authMode === "login" ? "update_password" : "login");
+for (const input of [username, password, newPassword]) {
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") submitAuth(authMode);
+  });
+}
+
+setInterval(updateElapsed, 1000);
+renderControls();

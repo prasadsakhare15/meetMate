@@ -6,13 +6,14 @@ import threading
 from collections import deque
 
 import pyaudiowpatch as pyaudio
+import numpy as np
 
 
 # Segmentation modes (SEGMENTATION_MODE env var).
 #
 #   "chunk" — original fixed-length chunks (30 s + 5 s overlap).
 #   "vad"   — small ~30 ms frames per channel, consumed by the VAD
-#             segmenter (agent/segmenter.py, Phase 2).
+#             segmenter.
 MODE_CHUNK = "chunk"
 MODE_VAD = "vad"
 
@@ -22,7 +23,6 @@ FRAME_QUEUE_MAX = 1000
 
 
 class DualAudioCapture:
-
     def __init__(
         self,
         chunk_duration=60,
@@ -31,6 +31,7 @@ class DualAudioCapture:
         mode=MODE_CHUNK,
         frame_ms=30,
     ):
+        """Initialize audio devices, queues, and capture state."""
         self.chunk_duration = chunk_duration
         self.overlap = overlap
 
@@ -39,9 +40,11 @@ class DualAudioCapture:
 
         self.mode = mode
         self.frame_ms = frame_ms
+        self.preview = False
+        self.levels = {"YOU": 0.0, "OTHERS": 0.0}
 
-        # Small frames for the VAD segmenter (Phase 2). Bounded so a
-        # stalled consumer cannot grow memory without limit.
+        # Bound the frame queue so a stalled consumer cannot grow memory
+        # without limit.
         self.frame_queue = queue.Queue(maxsize=FRAME_QUEUE_MAX)
         self.frames_dropped = 0
 
@@ -50,11 +53,7 @@ class DualAudioCapture:
 
         self.audio = pyaudio.PyAudio()
 
-        self.wasapi = (
-            self.audio.get_host_api_info_by_type(
-                pyaudio.paWASAPI
-            )
-        )
+        self.wasapi = self.audio.get_host_api_info_by_type(pyaudio.paWASAPI)
 
         # -----------------------------------------
         # Streams
@@ -114,10 +113,11 @@ class DualAudioCapture:
 
     @staticmethod
     def _device_name(device):
+        """Return a cleaned device name."""
         return str(device.get("name", "")).replace("\x00", "").strip()
 
     def serialize_output_devices(self):
-
+        """Return supported output devices in a UI-friendly format."""
         devices = []
 
         for i in range(self.audio.get_device_count()):
@@ -127,106 +127,85 @@ class DualAudioCapture:
                 device["hostApi"] == self.wasapi["index"]
                 and device["maxOutputChannels"] > 0
             ):
-                devices.append({
-                    "index": device["index"],
-                    "name": self._device_name(device),
-                })
+                devices.append(
+                    {
+                        "index": device["index"],
+                        "name": self._device_name(device),
+                    }
+                )
 
         return devices
 
     def serialize_microphones(self):
+        """Return WASAPI microphone endpoints in a UI-friendly format."""
+        return [
+            {"index": device["index"], "name": self._device_name(device)}
+            for device in self._wasapi_microphones()
+        ]
 
-        devices = []
+    def _is_wasapi_microphone(self, device):
+        return (
+            device["hostApi"] == self.wasapi["index"]
+            and device["maxInputChannels"] > 0
+            and not device["isLoopbackDevice"]
+        )
 
-        for i in range(self.audio.get_device_count()):
-            device = self.audio.get_device_info_by_index(i)
-
-            if device["maxInputChannels"] > 0:
-                devices.append({
-                    "index": device["index"],
-                    "name": self._device_name(device),
-                })
-
-        return devices
+    def _wasapi_microphones(self):
+        for index in range(self.audio.get_device_count()):
+            device = self.audio.get_device_info_by_index(index)
+            if self._is_wasapi_microphone(device):
+                yield device
 
     def resolve_loopback(self, output_index):
+        """Find the WASAPI loopback device for an output device."""
+        output_device = self.audio.get_device_info_by_index(int(output_index))
 
-        output_device = self.audio.get_device_info_by_index(
-            int(output_index)
-        )
-
-        loopback = (
-            self.audio
-            .get_wasapi_loopback_analogue_by_dict(
-                output_device
-            )
-        )
+        loopback = self.audio.get_wasapi_loopback_analogue_by_dict(output_device)
 
         if loopback is None:
-            raise RuntimeError(
-                "Could not find WASAPI loopback device."
-            )
+            raise RuntimeError("Could not find WASAPI loopback device.")
 
-        print(
-            f"Selected output: {self._device_name(output_device)}"
-        )
+        print(f"Selected output: {self._device_name(output_device)}")
         print(f"Loopback: {self._device_name(loopback)}")
 
         return loopback
 
     def resolve_microphone(self, mic_index):
-
+        """Return the selected WASAPI microphone endpoint."""
         device = self.audio.get_device_info_by_index(int(mic_index))
 
-        if device["maxInputChannels"] <= 0:
-            raise RuntimeError("Selected device is not a microphone.")
+        if not self._is_wasapi_microphone(device):
+            raise RuntimeError("Select a WASAPI microphone.")
 
         print(f"Selected microphone: {self._device_name(device)}")
         return device
 
     def list_output_devices(self):
-
+        """Print and return WASAPI output devices."""
         devices = []
 
-        print(
-            "\nAvailable WASAPI output devices:\n"
-        )
+        print("\nAvailable WASAPI output devices:\n")
 
-        for i in range(
-            self.audio.get_device_count()
-        ):
-
-            device = (
-                self.audio.get_device_info_by_index(i)
-            )
+        for i in range(self.audio.get_device_count()):
+            device = self.audio.get_device_info_by_index(i)
 
             if (
-                device["hostApi"]
-                == self.wasapi["index"]
+                device["hostApi"] == self.wasapi["index"]
                 and device["maxOutputChannels"] > 0
             ):
                 devices.append(device)
 
-                print(
-                    f"[{len(devices) - 1}] "
-                    f"{device['name']}"
-                )
+                print(f"[{len(devices) - 1}] {device['name']}")
 
         return devices
 
     def select_output_device(self):
-
+        """Prompt for an output device and return its loopback device."""
         devices = self.list_output_devices()
 
         while True:
-
             try:
-
-                choice = int(
-                    input(
-                        "\nSelect speakers/headphones: "
-                    )
-                )
+                choice = int(input("\nSelect speakers/headphones: "))
 
                 if 0 <= choice < len(devices):
                     break
@@ -238,28 +217,14 @@ class DualAudioCapture:
 
         output_device = devices[choice]
 
-        loopback = (
-            self.audio
-            .get_wasapi_loopback_analogue_by_dict(
-                output_device
-            )
-        )
+        loopback = self.audio.get_wasapi_loopback_analogue_by_dict(output_device)
 
         if loopback is None:
+            raise RuntimeError("Could not find WASAPI loopback device.")
 
-            raise RuntimeError(
-                "Could not find WASAPI loopback device."
-            )
+        print(f"\nSelected output: {output_device['name']}")
 
-        print(
-            f"\nSelected output: "
-            f"{output_device['name']}"
-        )
-
-        print(
-            f"Loopback: "
-            f"{loopback['name']}"
-        )
+        print(f"Loopback: {loopback['name']}")
 
         return loopback
 
@@ -268,45 +233,21 @@ class DualAudioCapture:
     # =================================================
 
     def list_microphones(self):
-
-        devices = []
-
-        print(
-            "\nAvailable microphones:\n"
-        )
-
-        for i in range(
-            self.audio.get_device_count()
-        ):
-
-            device = (
-                self.audio.get_device_info_by_index(i)
-            )
-
-            if device["maxInputChannels"] > 0:
-
-                devices.append(device)
-
-                print(
-                    f"[{len(devices) - 1}] "
-                    f"{device['name']}"
-                )
+        """Print and return available WASAPI microphone endpoints."""
+        devices = list(self._wasapi_microphones())
+        print("\nAvailable WASAPI microphones:\n")
+        for index, device in enumerate(devices):
+            print(f"[{index}] {self._device_name(device)}")
 
         return devices
 
     def select_microphone(self):
-
+        """Prompt for and return a microphone device."""
         devices = self.list_microphones()
 
         while True:
-
             try:
-
-                choice = int(
-                    input(
-                        "\nSelect microphone: "
-                    )
-                )
+                choice = int(input("\nSelect microphone: "))
 
                 if 0 <= choice < len(devices):
                     break
@@ -318,10 +259,7 @@ class DualAudioCapture:
 
         device = devices[choice]
 
-        print(
-            f"Selected microphone: "
-            f"{device['name']}"
-        )
+        print(f"Selected microphone: {device['name']}")
 
         return device
 
@@ -329,45 +267,25 @@ class DualAudioCapture:
     # START
     # =================================================
 
-    def start(
-        self,
-        system_device,
-        microphone_device
-    ):
-
+    def start(self, system_device, microphone_device, preview=False):
+        """Open audio streams and start capture threads."""
         if self.capture_started:
             return
 
         self.stop_event.clear()
+        self.preview = preview
+        self.levels = {"YOU": 0.0, "OTHERS": 0.0}
 
-        self.mic_sample_rate = int(
-            microphone_device[
-                "defaultSampleRate"
-            ]
-        )
+        self.mic_sample_rate = int(microphone_device["defaultSampleRate"])
 
-        self.system_sample_rate = int(
-            system_device[
-                "defaultSampleRate"
-            ]
-        )
+        self.system_sample_rate = int(system_device["defaultSampleRate"])
 
         self.mic_channels = 1
 
-        self.system_channels = min(
-            2,
-            int(
-                system_device[
-                    "maxInputChannels"
-                ]
-            )
-        )
+        self.system_channels = min(2, int(system_device["maxInputChannels"]))
 
         if self.system_channels <= 0:
-
-            raise RuntimeError(
-                "WASAPI loopback has no input channels."
-            )
+            raise RuntimeError("WASAPI loopback has no input channels.")
 
         # -----------------------------------------
         # Read size
@@ -389,40 +307,32 @@ class DualAudioCapture:
         # Open microphone ONCE
         # -----------------------------------------
 
-        print(
-            "\nOpening microphone stream..."
-        )
+        print("\nOpening microphone stream...")
 
         self.mic_stream = self.audio.open(
             format=pyaudio.paInt16,
             channels=self.mic_channels,
             rate=self.mic_sample_rate,
             input=True,
-            input_device_index=microphone_device[
-                "index"
-            ],
+            input_device_index=microphone_device["index"],
             frames_per_buffer=self.mic_read_frames,
-            start=True
+            start=True,
         )
 
         # -----------------------------------------
         # Open WASAPI loopback ONCE
         # -----------------------------------------
 
-        print(
-            "Opening WASAPI loopback stream..."
-        )
+        print("Opening WASAPI loopback stream...")
 
         self.system_stream = self.audio.open(
             format=pyaudio.paInt16,
             channels=self.system_channels,
             rate=self.system_sample_rate,
             input=True,
-            input_device_index=system_device[
-                "index"
-            ],
+            input_device_index=system_device["index"],
             frames_per_buffer=self.system_read_frames,
-            start=True
+            start=True,
         )
 
         # -----------------------------------------
@@ -430,15 +340,11 @@ class DualAudioCapture:
         # -----------------------------------------
 
         self.mic_thread = threading.Thread(
-            target=self._mic_capture_loop,
-            name="MicrophoneCapture",
-            daemon=True
+            target=self._mic_capture_loop, name="MicrophoneCapture", daemon=True
         )
 
         self.system_thread = threading.Thread(
-            target=self._system_capture_loop,
-            name="SystemAudioCapture",
-            daemon=True
+            target=self._system_capture_loop, name="SystemAudioCapture", daemon=True
         )
 
         self.capture_started = True
@@ -446,32 +352,26 @@ class DualAudioCapture:
         self.mic_thread.start()
         self.system_thread.start()
 
-        print(
-            "Microphone capture thread running."
-        )
+        print("Microphone capture thread running.")
 
-        print(
-            "WASAPI loopback thread running."
-        )
+        print("WASAPI loopback thread running.")
 
-        print(
-            "Audio capture started."
-        )
+        print("Audio capture started.")
 
     # =================================================
     # MICROPHONE THREAD
     # =================================================
 
     def _mic_capture_loop(self):
-
+        """Read microphone audio until capture is stopped or fails."""
         while not self.stop_event.is_set():
-
             try:
-
                 data = self.mic_stream.read(
-                    self.mic_read_frames,
-                    exception_on_overflow=False
+                    self.mic_read_frames, exception_on_overflow=False
                 )
+                self._measure_level("YOU", data)
+                if self.preview:
+                    continue
 
                 if self.mode == MODE_VAD:
                     self._emit_frame(
@@ -482,18 +382,12 @@ class DualAudioCapture:
                     )
                 else:
                     with self.mic_lock:
-
                         self.mic_buffer.append(data)
 
-                        self.mic_frames += (
-                            self.mic_read_frames
-                        )
+                        self.mic_frames += self.mic_read_frames
 
             except Exception as e:
-
-                print(
-                    "\n❌ Microphone capture error:"
-                )
+                print("\n❌ Microphone capture error:")
 
                 print(e)
 
@@ -506,15 +400,15 @@ class DualAudioCapture:
     # =================================================
 
     def _system_capture_loop(self):
-
+        """Read loopback audio until capture is stopped or fails."""
         while not self.stop_event.is_set():
-
             try:
-
                 data = self.system_stream.read(
-                    self.system_read_frames,
-                    exception_on_overflow=False
+                    self.system_read_frames, exception_on_overflow=False
                 )
+                self._measure_level("OTHERS", data)
+                if self.preview:
+                    continue
 
                 if self.mode == MODE_VAD:
                     self._emit_frame(
@@ -525,18 +419,12 @@ class DualAudioCapture:
                     )
                 else:
                     with self.system_lock:
-
                         self.system_buffer.append(data)
 
-                        self.system_frames += (
-                            self.system_read_frames
-                        )
+                        self.system_frames += self.system_read_frames
 
             except Exception as e:
-
-                print(
-                    "\n❌ WASAPI capture error:"
-                )
+                print("\n❌ WASAPI capture error:")
 
                 print(e)
 
@@ -548,12 +436,16 @@ class DualAudioCapture:
     # FRAME EMISSION (vad mode)
     # =================================================
 
-    def _emit_frame(self, channel, data, sample_rate, n_channels):
-        """Queue one small frame for the VAD segmenter (Phase 2)."""
+    def _measure_level(self, channel, data):
+        samples = np.frombuffer(data, dtype="<i2")
+        if samples.size:
+            peak = max(int(samples.max()), -int(samples.min())) / 32768
+            self.levels[channel] = max(peak, self.levels[channel] * 0.93)
 
-        duration = len(data) / (
-            self.sample_width * n_channels * sample_rate
-        )
+    def _emit_frame(self, channel, data, sample_rate, n_channels):
+        """Queue one small frame for VAD segmentation."""
+
+        duration = len(data) / (self.sample_width * n_channels * sample_rate)
 
         frame = {
             "channel": channel,
@@ -603,8 +495,7 @@ class DualAudioCapture:
     # =================================================
 
     def chunk_ready(self):
-
-        # The chunk path is disabled in vad mode — frames only.
+        """Check whether both chunk buffers contain enough audio."""
         if self.mode == MODE_VAD:
             return False
 
@@ -612,76 +503,42 @@ class DualAudioCapture:
             return False
 
         required_mic_frames = int(
-            self.mic_sample_rate
-            * (
-                self.chunk_duration
-                + self.overlap
-            )
+            self.mic_sample_rate * (self.chunk_duration + self.overlap)
         )
 
         required_system_frames = int(
-            self.system_sample_rate
-            * (
-                self.chunk_duration
-                + self.overlap
-            )
+            self.system_sample_rate * (self.chunk_duration + self.overlap)
         )
 
         with self.mic_lock:
-
-            mic_ready = (
-                self.mic_frames
-                >= required_mic_frames
-            )
+            mic_ready = self.mic_frames >= required_mic_frames
 
         with self.system_lock:
+            system_ready = self.system_frames >= required_system_frames
 
-            system_ready = (
-                self.system_frames
-                >= required_system_frames
-            )
-
-        return (
-            mic_ready
-            and system_ready
-        )
+        return mic_ready and system_ready
 
     # =================================================
     # CREATE CHUNK
     # =================================================
 
     def record_chunk(self):
-
+        """Write the next audio chunk while retaining its overlap."""
         if not self.chunk_ready():
-
             return None
 
         chunk_number = self.chunk_number
 
-        mic_file = os.path.join(
-            self.output_dir,
-            f"mic_{chunk_number:04d}.wav"
-        )
+        mic_file = os.path.join(self.output_dir, f"mic_{chunk_number:04d}.wav")
 
-        system_file = os.path.join(
-            self.output_dir,
-            f"system_{chunk_number:04d}.wav"
-        )
+        system_file = os.path.join(self.output_dir, f"system_{chunk_number:04d}.wav")
 
         mic_frames_needed = int(
-            self.mic_sample_rate
-            * (
-                self.chunk_duration
-                + self.overlap
-            )
+            self.mic_sample_rate * (self.chunk_duration + self.overlap)
         )
 
         system_frames_needed = int(
-            self.system_sample_rate
-            * (
-                self.chunk_duration
-                + self.overlap
-            )
+            self.system_sample_rate * (self.chunk_duration + self.overlap)
         )
 
         # -----------------------------------------
@@ -689,53 +546,29 @@ class DualAudioCapture:
         # -----------------------------------------
 
         with self.mic_lock:
-
-            mic_bytes = b"".join(
-                self.mic_buffer
-            )
+            mic_bytes = b"".join(self.mic_buffer)
 
         with self.system_lock:
+            system_bytes = b"".join(self.system_buffer)
 
-            system_bytes = b"".join(
-                self.system_buffer
-            )
-
-        mic_bytes_needed = (
-            mic_frames_needed
-            * self.mic_channels
-            * self.sample_width
-        )
+        mic_bytes_needed = mic_frames_needed * self.mic_channels * self.sample_width
 
         system_bytes_needed = (
-            system_frames_needed
-            * self.system_channels
-            * self.sample_width
+            system_frames_needed * self.system_channels * self.sample_width
         )
 
-        mic_chunk = mic_bytes[
-            :mic_bytes_needed
-        ]
+        mic_chunk = mic_bytes[:mic_bytes_needed]
 
-        system_chunk = system_bytes[
-            :system_bytes_needed
-        ]
+        system_chunk = system_bytes[:system_bytes_needed]
 
         # -----------------------------------------
         # Save WAV
         # -----------------------------------------
 
-        self._write_wav(
-            mic_file,
-            mic_chunk,
-            self.mic_channels,
-            self.mic_sample_rate
-        )
+        self._write_wav(mic_file, mic_chunk, self.mic_channels, self.mic_sample_rate)
 
         self._write_wav(
-            system_file,
-            system_chunk,
-            self.system_channels,
-            self.system_sample_rate
+            system_file, system_chunk, self.system_channels, self.system_sample_rate
         )
 
         # -----------------------------------------
@@ -744,136 +577,70 @@ class DualAudioCapture:
         # Keep the final `overlap` seconds!
         # -----------------------------------------
 
-        mic_frames_to_remove = int(
-            self.mic_sample_rate
-            * self.chunk_duration
-        )
+        mic_frames_to_remove = int(self.mic_sample_rate * self.chunk_duration)
 
-        system_frames_to_remove = int(
-            self.system_sample_rate
-            * self.chunk_duration
-        )
+        system_frames_to_remove = int(self.system_sample_rate * self.chunk_duration)
 
-        self._remove_frames(
-            "mic",
-            mic_frames_to_remove
-        )
+        self._remove_frames("mic", mic_frames_to_remove)
 
-        self._remove_frames(
-            "system",
-            system_frames_to_remove
-        )
+        self._remove_frames("system", system_frames_to_remove)
 
         self.chunk_number += 1
 
-        print(
-            f"\nCreated chunk {chunk_number}"
-        )
+        print(f"\nCreated chunk {chunk_number}")
 
-        print(
-            f"  {mic_file}"
-        )
+        print(f"  {mic_file}")
 
-        print(
-            f"  {system_file}"
-        )
+        print(f"  {system_file}")
 
-        return (
-            system_file,
-            mic_file,
-            chunk_number
-        )
+        return (system_file, mic_file, chunk_number)
 
     # =================================================
     # REMOVE FRAMES WHILE KEEPING OVERLAP
     # =================================================
 
-    def _remove_frames(
-        self,
-        source,
-        frames_to_remove
-    ):
-
+    def _remove_frames(self, source, frames_to_remove):
+        """Remove captured frames while preserving the remaining overlap."""
         if source == "mic":
-
             buffer = self.mic_buffer
             lock = self.mic_lock
             channels = self.mic_channels
 
         else:
-
             buffer = self.system_buffer
             lock = self.system_lock
             channels = self.system_channels
 
-        bytes_to_remove = (
-            frames_to_remove
-            * channels
-            * self.sample_width
-        )
+        bytes_to_remove = frames_to_remove * channels * self.sample_width
 
         with lock:
-
             data = b"".join(buffer)
 
-            remaining = data[
-                bytes_to_remove:
-            ]
+            remaining = data[bytes_to_remove:]
 
             buffer.clear()
 
             if remaining:
-
-                buffer.append(
-                    remaining
-                )
+                buffer.append(remaining)
 
             if source == "mic":
-
-                self.mic_frames = (
-                    len(remaining)
-                    // (
-                        channels
-                        * self.sample_width
-                    )
-                )
+                self.mic_frames = len(remaining) // (channels * self.sample_width)
 
             else:
-
-                self.system_frames = (
-                    len(remaining)
-                    // (
-                        channels
-                        * self.sample_width
-                    )
-                )
+                self.system_frames = len(remaining) // (channels * self.sample_width)
 
     # =================================================
     # WRITE WAV
     # =================================================
 
-    def _write_wav(
-        self,
-        filename,
-        data,
-        channels,
-        sample_rate
-    ):
-
-        with wave.open(
-            filename,
-            "wb"
-        ) as wf:
-
+    def _write_wav(self, filename, data, channels, sample_rate):
+        """Write raw PCM bytes to a WAV file."""
+        with wave.open(filename, "wb") as wf:
             wf.setnchannels(channels)
 
-            wf.setsampwidth(
-                self.sample_width
-            )
+            wf.setsampwidth(self.sample_width)
 
-            wf.setframerate(
-                sample_rate
-            )
+            wf.setframerate(sample_rate)
 
             wf.writeframes(data)
 
@@ -881,31 +648,22 @@ class DualAudioCapture:
     # STOP
     # =================================================
 
-    def stop(self):
-
-        if not self.capture_started:
+    def stop(self, keep_frames=False):
+        """Stop streams and optionally leave queued VAD frames for final processing."""
+        if not self.capture_started and self.mic_stream is None and self.system_stream is None:
             return
 
-        print(
-            "\nStopping audio capture..."
-        )
+        print("\nStopping audio capture...")
 
         self.stop_event.set()
 
         if self.mic_thread:
-
-            self.mic_thread.join(
-                timeout=2
-            )
+            self.mic_thread.join(timeout=2)
 
         if self.system_thread:
-
-            self.system_thread.join(
-                timeout=2
-            )
+            self.system_thread.join(timeout=2)
 
         if self.mic_stream:
-
             try:
                 self.mic_stream.stop_stream()
             except Exception:
@@ -919,7 +677,6 @@ class DualAudioCapture:
             self.mic_stream = None
 
         if self.system_stream:
-
             try:
                 self.system_stream.stop_stream()
             except Exception:
@@ -940,27 +697,24 @@ class DualAudioCapture:
             self.system_buffer.clear()
             self.system_frames = 0
 
-        while True:
-            try:
-                self.frame_queue.get_nowait()
-            except queue.Empty:
-                break
+        if not keep_frames:
+            self.drain_frames(max_items=FRAME_QUEUE_MAX)
 
         self.chunk_number = 1
         self.mic_thread = None
         self.system_thread = None
         self.capture_started = False
+        self.preview = False
+        self.levels = {"YOU": 0.0, "OTHERS": 0.0}
 
-        print(
-            "Audio streams closed safely."
-        )
+        print("Audio streams closed safely.")
 
     # =================================================
     # CLOSE
     # =================================================
 
     def close(self):
-
+        """Stop capture and release the PyAudio resources."""
         self.stop()
 
         try:
@@ -968,6 +722,4 @@ class DualAudioCapture:
         except Exception:
             pass
 
-        print(
-            "PyAudio terminated."
-        )
+        print("PyAudio terminated.")

@@ -8,7 +8,10 @@ survives both a dropped WebSocket and a cloud server restart.
 
 import json
 import os
+import re
 import time
+from pathlib import Path
+from uuid import UUID
 
 from meeting_context import MeetingContext
 from transcript_store import TranscriptStore
@@ -16,6 +19,16 @@ from transcript_store import TranscriptStore
 
 # How long a disconnected or finished meeting stays resumable.
 MEETING_TTL = int(os.getenv("MEETING_TTL_SECONDS", 6 * 60 * 60))
+TRANSCRIPT_RETENTION_SECONDS = int(os.getenv("TRANSCRIPT_RETENTION_SECONDS", "0"))
+
+
+def is_meeting_id(value):
+    if not isinstance(value, str) or len(value) != 36:
+        return False
+    try:
+        return str(UUID(value)) == value
+    except ValueError:
+        return False
 
 
 class MeetingState:
@@ -25,6 +38,7 @@ class MeetingState:
         meeting_id,
         transcript_dir="transcripts",
         state_dir="meetings",
+        owner_user_id=None,
     ):
 
         self.meeting_id = meeting_id
@@ -36,7 +50,7 @@ class MeetingState:
             output_dir=transcript_dir,
             label=meeting_id,
         )
-        self.owner_user_id = None  # set by the session that created the meeting
+        self.owner_user_id = owner_user_id
         self.last_auto_suggest = 0.0
         self.last_auto_question = ""
 
@@ -80,6 +94,7 @@ class MeetingState:
 
         data = {
             "meeting_id": self.meeting_id,
+            "owner_user_id": self.owner_user_id,
             "ended": self.ended,
             "last_seen": self.last_seen,
             "last_auto_suggest": self.last_auto_suggest,
@@ -87,6 +102,7 @@ class MeetingState:
             "transcript": {
                 "txt_file": self.store.txt_file,
                 "json_file": self.store.json_file,
+                "segment_count": len(self.store.segments),
             },
             "context": self.context.snapshot(),
         }
@@ -99,7 +115,15 @@ class MeetingState:
         with open(temporary, "w", encoding="utf-8") as file:
             json.dump(data, file, indent=2, ensure_ascii=False)
 
-        os.replace(temporary, self.state_path)
+        for attempt in range(4):
+            try:
+                os.replace(temporary, self.state_path)
+                break
+            except PermissionError:
+                if os.name != "nt" or attempt == 3:
+                    raise
+                # A Windows reader can briefly block replacement of the snapshot.
+                time.sleep(0.025 * (attempt + 1))
 
     @classmethod
     def load(cls, meeting_id, state_dir, transcript_dir):
@@ -115,16 +139,17 @@ class MeetingState:
             meeting_id,
             transcript_dir=transcript_dir,
             state_dir=state_dir,
+            owner_user_id=data.get("owner_user_id"),
         )
 
         transcript = data.get("transcript", {})
         txt_file = transcript.get("txt_file")
         json_file = transcript.get("json_file")
+        state.context.restore(data.get("context", {}))
 
         if txt_file and json_file:
             state.store = TranscriptStore.resume(
-                txt_file,
-                json_file,
+                txt_file, json_file, state.context, transcript.get("segment_count"),
             )
 
         state.ended = bool(data.get("ended", False))
@@ -137,7 +162,6 @@ class MeetingState:
         state.last_auto_question = str(
             data.get("last_auto_question", "")
         )
-        state.context.restore(data.get("context", {}))
 
         return state
 
@@ -149,44 +173,55 @@ class MeetingRegistry:
         state_dir="meetings",
         transcript_dir="transcripts",
         ttl=None,
+        transcript_retention=None,
     ):
 
         self.state_dir = state_dir
         self.transcript_dir = transcript_dir
         self.ttl = MEETING_TTL if ttl is None else ttl
+        self.transcript_retention = (
+            TRANSCRIPT_RETENTION_SECONDS if transcript_retention is None else transcript_retention
+        )
+        self._last_transcript_prune = None
 
         self._meetings = {}
         self._load_existing()
+        self._prune_transcripts()
 
     def get(self, meeting_id):
         return self._meetings.get(meeting_id)
 
-    def get_or_create(self, meeting_id):
+    def get_or_create(self, meeting_id, owner_user_id):
         """Return ``(state, created)``.
 
         ``created`` is False when an earlier meeting is resumed, whether it
         was still in memory or restored from disk after a restart.
         """
 
+        if not is_meeting_id(meeting_id):
+            raise ValueError("Invalid meeting ID.")
+
         self._evict()
 
         existing = self._meetings.get(meeting_id)
 
-        if existing is not None and not existing.ended:
+        if existing is not None:
             return existing, False
 
-        # Already finished in memory: start over rather than re-read its
-        # file. Otherwise try to restore it from disk.
-        state = None if existing is not None else self._load(meeting_id)
+        state = self._load(meeting_id)
 
-        if state is not None and not state.ended:
+        if state is not None:
             self._meetings[meeting_id] = state
             return state, False
+
+        if Path(self.state_dir, f"{meeting_id}.json").exists():
+            raise ValueError("The saved meeting could not be restored.")
 
         state = MeetingState(
             meeting_id,
             transcript_dir=self.transcript_dir,
             state_dir=self.state_dir,
+            owner_user_id=owner_user_id,
         )
         state.save()
 
@@ -194,16 +229,17 @@ class MeetingRegistry:
 
         return state, True
 
-    def end(self, meeting_id):
+    def end(self, meeting_id, owner_user_id):
 
         state = self._meetings.get(meeting_id)
 
-        if state is None:
+        if state is None or state.owner_user_id != owner_user_id:
             return None
 
         state.ended = True
         state.touch()
         state.save()
+        state.store.flush_exports(force=True)
 
         return state
 
@@ -247,6 +283,8 @@ class MeetingRegistry:
                 continue
 
             meeting_id = name[: -len(".json")]
+            if not is_meeting_id(meeting_id):
+                continue
 
             state = self._load(meeting_id)
 
@@ -259,13 +297,49 @@ class MeetingRegistry:
 
         for meeting_id, state in list(self._meetings.items()):
 
-            if state.last_seen >= cutoff:
+            if state.websocket is not None or state.last_seen >= cutoff:
                 continue
 
             print(f"Evicting stale meeting {meeting_id}.")
 
             self._meetings.pop(meeting_id, None)
             self._delete_state_file(meeting_id)
+
+        self._prune_transcripts()
+
+    def _prune_transcripts(self):
+        """Expire closed transcripts only when an operator configures retention."""
+        if self.transcript_retention <= 0:
+            return
+        now = time.time()
+        if self._last_transcript_prune is not None and now - self._last_transcript_prune < 3600:
+            return
+        self._last_transcript_prune = now
+        directory = Path(self.transcript_dir)
+        if not directory.is_dir():
+            return
+
+        groups = {}
+        for path in directory.iterdir():
+            if path.suffix not in (".json", ".jsonl", ".txt") or path.is_symlink():
+                continue
+            prefix, _, meeting_id = path.stem.rpartition("_")
+            if not re.fullmatch(r"meeting_\d{8}_\d{6}", prefix) or not is_meeting_id(meeting_id):
+                continue
+            state = self._meetings.get(meeting_id)
+            if state is None and Path(self.state_dir, f"{meeting_id}.json").exists():
+                continue
+            if path.is_file() and (state is None or state.ended):
+                groups.setdefault(path.stem, []).append(path)
+
+        cutoff = now - self.transcript_retention
+        for files in groups.values():
+            try:
+                if max(path.stat().st_mtime for path in files) < cutoff:
+                    for path in files:
+                        path.unlink(missing_ok=True)
+            except OSError as error:
+                print(f"Could not prune expired transcript: {error}")
 
     def _delete_state_file(self, meeting_id):
 

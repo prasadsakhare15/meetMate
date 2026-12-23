@@ -102,6 +102,14 @@ Thumbs.db
 *.swp
 
 # ==============================
+# Project documents and presentations (not source code)
+# ==============================
+
+BE_Project_Report/
+Presentation/
+Survey_Paper/
+
+# ==============================
 # Node.js / Electron
 # ==============================
 

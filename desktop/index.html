@@ -1,264 +1,157 @@
-<!DOCTYPE html>
+<!doctype html>
 <html>
-<head>
-    <meta charset="UTF-8">
+  <head>
+    <meta charset="UTF-8" />
     <title>Meeting Copilot</title>
-    <link rel="stylesheet" href="style.css">
-</head>
+    <link rel="stylesheet" href="style.css" />
+  </head>
 
-<body>
-
-<div class="window">
-
-    <!-- LOGIN OVERLAY -->
-    <div class="login-overlay" id="login-overlay">
-
+  <body>
+    <div class="window">
+      <!-- LOGIN OVERLAY -->
+      <div class="login-overlay" id="login-overlay" role="dialog" aria-modal="true" aria-labelledby="login-title">
         <div class="login-card">
+          <h1 class="login-title" id="login-title">Sign in to Meeting Copilot</h1>
 
-            <div class="login-logo">✦</div>
+          <label class="field-label" for="login-username"> Username </label>
+          <input
+            id="login-username"
+            class="login-input"
+            type="text"
+            autocomplete="username"
+            spellcheck="false"
+          />
 
-            <div class="login-title">
-                Sign in to Meeting Copilot
-            </div>
+          <label class="field-label" id="label-password" for="login-password">
+            Password
+          </label>
+          <input
+            id="login-password"
+            class="login-input"
+            type="password"
+            autocomplete="current-password"
+          />
 
-            <div class="login-subtitle">
-                Your account keeps meetings private to you.
-            </div>
-
-            <label class="field-label" for="login-username">
-                Username
+          <div id="new-password-container" style="display: none">
+            <label
+              class="field-label"
+              for="login-new-password"
+              style="margin-top: 7px; display: block"
+            >
+              New password
             </label>
             <input
-                id="login-username"
-                class="login-input"
-                type="text"
-                autocomplete="username"
-                spellcheck="false"
-            >
+              id="login-new-password"
+              class="login-input"
+              type="password"
+              autocomplete="new-password"
+            />
+          </div>
 
-            <label class="field-label" id="label-password" for="login-password">
-                Password
-            </label>
-            <input
-                id="login-password"
-                class="login-input"
-                type="password"
-                autocomplete="current-password"
-            >
+          <div id="login-error" class="login-error"></div>
 
-            <div id="new-password-container" style="display: none;">
-                <label class="field-label" for="login-new-password" style="margin-top: 7px; display: block;">
-                    New password
-                </label>
-                <input
-                    id="login-new-password"
-                    class="login-input"
-                    type="password"
-                    autocomplete="new-password"
-                >
-            </div>
+          <button id="login-btn" class="login-btn">Sign in</button>
 
-            <div
-                id="login-error"
-                class="login-error"
-            >
-            </div>
-
+          <div style="display: flex; gap: 8px">
             <button
-                id="login-btn"
-                class="login-btn"
+              id="register-btn"
+              class="login-btn secondary"
+              style="flex: 1"
             >
-                Sign in
+              Create account
             </button>
-
-            <div style="display: flex; gap: 8px;">
-                <button
-                    id="register-btn"
-                    class="login-btn secondary"
-                    style="flex: 1;"
-                >
-                    Create account
-                </button>
-                <button
-                    id="show-change-password-btn"
-                    class="login-btn secondary"
-                    style="flex: 1;"
-                >
-                    Change password
-                </button>
-            </div>
-
-            <div class="login-hint">
-                Runs against your own cloud server.
-            </div>
+            <button
+              id="show-change-password-btn"
+              class="login-btn secondary"
+              style="flex: 1"
+            >
+              Change password
+            </button>
+          </div>
 
         </div>
+      </div>
 
-    </div>
-
-    <!-- HEADER -->
-    <div class="header" id="drag-region">
-
+      <!-- HEADER -->
+      <div class="header" id="drag-region">
         <div class="brand">
-            <div class="logo">✦</div>
+          <div class="logo">✦</div>
 
-            <div>
-                <div class="title">Meeting Copilot</div>
+          <div>
+            <div class="title">Meeting Copilot</div>
 
-                <div class="status">
-                    <span id="status-dot"></span>
-                    <span id="status">Connecting...</span>
-                </div>
+            <div class="status">
+              <span id="status-dot"></span>
+              <span id="status" role="status">Connecting…</span>
+              <span class="recording" id="recording" hidden><span class="record-dot"></span><time id="elapsed">00:00</time></span>
             </div>
+          </div>
         </div>
 
         <div class="window-controls">
+          <button id="compact-stop" class="compact-stop" hidden>Stop</button>
+          <button id="collapse-btn" title="Collapse" aria-label="Collapse">−</button>
 
-            <button id="collapse-btn" title="Collapse">
-                −
-            </button>
-
-            <button id="close-btn" title="Close">
-                ×
-            </button>
-
+          <button id="close-btn" title="Close" aria-label="Close">×</button>
         </div>
+      </div>
 
+      <!-- MAIN CONTENT -->
+      <div class="content" id="content">
+        <section class="section answer-section" aria-labelledby="suggestion-heading">
+          <div class="section-header">
+            <h2 id="suggestion-heading" class="section-label">Suggested reply</h2>
+            <button id="copy-btn" class="small-btn" hidden>Copy reply</button>
+          </div>
+          <p id="suggestion-status" class="empty" role="status">Start a meeting to get suggestions.</p>
+          <div id="answer" class="answer" aria-live="polite" hidden></div>
+          <button id="retry-btn" class="small-btn" hidden>Retry</button>
+          <dl class="suggestion-details" id="suggestion-details" hidden>
+            <div id="question-row"><dt>Question heard</dt><dd id="question"></dd></div>
+            <div id="followup-row"><dt>Follow-up</dt><dd id="followup"></dd></div>
+            <div id="keypoint-row"><dt>Key point</dt><dd id="keypoint"></dd></div>
+          </dl>
+        </section>
+        <p id="operation-error" class="operation-error" role="alert" hidden></p>
+
+        <section class="audio-panel" aria-label="Audio">
+          <div class="meter-grid">
+            <label>You <meter id="you-level" min="0" max="1" value="0"></meter></label>
+            <label>Others <meter id="others-level" min="0" max="1" value="0"></meter></label>
+          </div>
+          <details class="utility-panel" id="setup-panel" open>
+            <summary>Audio setup</summary>
+            <label class="field-label" for="output-select">Speakers / headphones</label>
+            <select id="output-select" class="device-select"><option value="">Waiting for devices…</option></select>
+            <label class="field-label" for="mic-select">Microphone</label>
+            <select id="mic-select" class="device-select"><option value="">Waiting for devices…</option></select>
+            <button id="test-audio" class="small-btn">Test audio</button>
+          </details>
+        </section>
+
+        <details class="utility-panel" id="transcript-panel">
+          <summary>Recent transcript</summary>
+          <p id="transcript-empty" class="empty">Transcribed speech will appear here.</p>
+          <ol id="transcript" class="transcript" aria-label="Recent transcript" hidden></ol>
+        </details>
+
+        <details class="utility-panel" id="account-panel" hidden>
+          <summary>Account <span id="account-username"></span></summary>
+          <div class="account-actions">
+            <button id="account-password" class="small-btn">Change password</button>
+            <button id="sign-out" class="small-btn">Sign out</button>
+          </div>
+          <p id="account-notice" class="empty" role="status" hidden></p>
+        </details>
+      </div>
+
+      <!-- FOOTER -->
+      <div class="footer" id="footer">
+        <button id="capture-btn" class="capture-btn">Start meeting</button>
+        <button id="helpButton" class="help-button">Help Me <kbd>Ctrl+Space</kbd></button>
+      </div>
     </div>
 
-
-    <!-- MAIN CONTENT -->
-    <div class="content" id="content">
-
-        <section class="setup-panel" id="setup-panel">
-
-            <div class="section-label">AUDIO</div>
-
-            <label class="field-label" for="output-select">
-                Speakers / headphones
-            </label>
-            <select id="output-select" class="device-select">
-                <option value="">Waiting for devices...</option>
-            </select>
-
-            <label class="field-label" for="mic-select">
-                Microphone
-            </label>
-            <select id="mic-select" class="device-select">
-                <option value="">Waiting for devices...</option>
-            </select>
-
-            <button id="capture-btn" class="capture-btn">
-                Start meeting
-            </button>
-
-        </section>
-
-        <!-- QUESTION -->
-        <section class="section">
-
-            <div class="section-label">
-                <span>QUESTION</span>
-            </div>
-
-            <div
-                id="question"
-                class="question empty"
-            >
-                Listening for a question...
-            </div>
-
-        </section>
-
-
-        <!-- ANSWER -->
-        <section class="section answer-section">
-
-            <div class="section-header">
-
-                <span class="section-label">
-                    SUGGESTED RESPONSE
-                </span>
-
-                <button
-                    id="copy-btn"
-                    class="small-btn"
-                >
-                    Copy
-                </button>
-
-            </div>
-
-            <div
-                id="answer"
-                class="answer empty"
-            >
-                Your suggested response will appear here.
-            </div>
-
-        </section>
-
-
-        <!-- FOLLOW UP -->
-        <section class="section">
-
-            <div class="section-label">
-                FOLLOW-UP
-            </div>
-
-            <div
-                id="followup"
-                class="followup empty"
-            >
-                —
-            </div>
-
-        </section>
-
-
-        <!-- KEY POINT -->
-        <section class="section">
-
-            <div class="section-label">
-                KEY POINT
-            </div>
-
-            <div
-                id="keypoint"
-                class="keypoint empty"
-            >
-                —
-            </div>
-
-        </section>
-
-    </div>
-
-
-    <!-- FOOTER -->
-    <div class="footer" id="footer">
-
-        <button
-            id="regenerate-btn"
-            class="action-btn"
-        >
-            ↻ Regenerate
-        </button>
-
-        <span class="shortcut">
-            Ctrl + Space
-        </span>
-
-    </div>
-
-    <button id="helpButton" class="help-button">
-    🚨 HELP ME
-        <span>Ctrl + Space</span>
-    </button>
-
-</div>
-
-<script src="renderer.js"></script>
-
-</body>
+    <script src="renderer.js"></script>
+  </body>
 </html>

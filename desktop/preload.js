@@ -1,42 +1,31 @@
-const {
-    contextBridge,
-    ipcRenderer
-} = require("electron");
+const { contextBridge, ipcRenderer } = require("electron");
 
+contextBridge.exposeInMainWorld("meetingAssistant", {
+  requestHelp: () => {
+    ipcRenderer.send("REQUEST_HELP");
+  },
 
-contextBridge.exposeInMainWorld(
-    "meetingAssistant",
-    {
-        requestHelp: () => {
-            ipcRenderer.send("REQUEST_HELP");
-        },
+  closeWindow: () => {
+    ipcRenderer.send("close-window");
+  },
 
-        closeWindow: () => {
-            ipcRenderer.send("close-window");
-        },
+  toggleCollapse: (isCollapsed) => {
+    ipcRenderer.send("toggle-collapse", isCollapsed);
+  },
 
-        requestRegenerate: () => {
-            ipcRenderer.send("regenerate");
-        },
+  onBackendStatus: (callback) => {
+    ipcRenderer.on("backend-status", (event, state) => callback(state));
+  },
 
-        toggleCollapse: (isCollapsed) => {
-            ipcRenderer.send("toggle-collapse", isCollapsed);
-        },
+  onMessage: (callback) => {
+    ipcRenderer.on("backend-message", (event, message) => callback(message));
+  },
 
-        onBackendStatus: (callback) => {
-            ipcRenderer.on("backend-status", (event, state) => callback(state));
-        },
+  onHotkey: (callback) => {
+    ipcRenderer.on("hotkey", (event) => callback());
+  },
 
-        onMessage: (callback) => {
-            ipcRenderer.on("backend-message", (event, message) => callback(message));
-        },
-
-        onHotkey: (callback) => {
-            ipcRenderer.on("hotkey", (event) => callback());
-        },
-
-        sendToAgent: (message) => {
-            ipcRenderer.send("agent-message", message);
-        }
-    }
-);
+  sendToAgent: (message) => {
+    ipcRenderer.send("agent-message", message);
+  },
+});

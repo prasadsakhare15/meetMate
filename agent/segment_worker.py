@@ -1,4 +1,4 @@
-"""Priority queue + single Whisper worker for VAD segments (Phase 3).
+"""Priority queue and single Whisper worker for VAD segments.
 
 Finished segments from the segmenter go into a queue where OTHERS (the
 remote speakers, whose questions trigger suggestions) are dequeued before
@@ -36,17 +36,30 @@ class _SegmentQueue:
     """FIFO within a channel; OTHERS dequeued before YOU. Stop discards."""
 
     def __init__(self):
+        """Create the priority queues and their synchronization condition."""
         self._cond = threading.Condition()
         self._others = []
         self._you = []
         self._stopped = False
+        self._inflight = False
 
     @property
     def size(self):
+        """Return the number of queued segments."""
         with self._cond:
             return len(self._others) + len(self._you)
 
+    @property
+    def busy(self):
+        with self._cond:
+            return self._inflight or bool(self._others or self._you)
+
+    def drain(self, timeout):
+        with self._cond:
+            return self._cond.wait_for(lambda: not self.busy, timeout)
+
     def put(self, segment):
+        """Add a segment unless the queue has been stopped."""
         with self._cond:
             if self._stopped:
                 return False
@@ -67,10 +80,16 @@ class _SegmentQueue:
             if self._stopped:
                 return None
 
+            self._inflight = True
             if self._others:
                 return self._others.pop(0)
 
             return self._you.pop(0)
+
+    def done(self):
+        with self._cond:
+            self._inflight = False
+            self._cond.notify_all()
 
     def drop_oldest(self, channel):
         """Evict one queued segment of that channel; False if none."""
@@ -82,6 +101,7 @@ class _SegmentQueue:
             return False
 
     def stop(self):
+        """Stop the queue, discard pending work, and wake waiting readers."""
         with self._cond:
             self._stopped = True
             self._others.clear()  # discard the backlog
@@ -93,18 +113,12 @@ class SegmentWorker:
     """Single thread: segment in, transcript to the cloud out."""
 
     def __init__(self, transcriber, on_transcript):
-
+        """Set up the transcriber, callback, queue, and worker state."""
         self.transcriber = transcriber
         self.on_transcript = on_transcript  # callback(items, key)
 
         self._queue = _SegmentQueue()
         self._thread = None
-
-        # Tracks the segment currently being transcribed, so the agent
-        # can wait for it at end of meeting (drain) instead of letting
-        # it send after END_MEETING.
-        self._activity = threading.Condition()
-        self._inflight = 0
 
         # Per-channel state (transcripts never bleed across channels).
         self.previous_text = {"YOU": "", "OTHERS": ""}
@@ -118,6 +132,7 @@ class SegmentWorker:
     # ----------------------------------------------------------
 
     def start(self):
+        """Start the background transcription thread."""
         self._thread = threading.Thread(
             target=self._run,
             name="SegmentWorker",
@@ -142,14 +157,13 @@ class SegmentWorker:
             if self._thread.is_alive():
                 print(
                     f"[worker] still transcribing after {join_timeout:.0f}s "
-                    f"— it may send after the meeting ended."
+                    f"— the last transcript may be discarded."
                 )
 
     @property
     def busy(self):
         """True while a segment is queued or being transcribed."""
-        with self._activity:
-            return bool(self._inflight or self._queue.size)
+        return self._queue.busy
 
     def drain(self, timeout=15.0):
         """Wait until queued and in-flight segments are finished.
@@ -159,17 +173,11 @@ class SegmentWorker:
         idle, False on timeout.
         """
 
-        deadline = time.monotonic() + timeout
-
-        with self._activity:
-            while (self._inflight or self._queue.size) \
-                    and time.monotonic() < deadline:
-                self._activity.wait(0.05)
-
-            return not (self._inflight or self._queue.size)
+        return self._queue.drain(timeout)
 
     @property
     def pending(self):
+        """Return the number of queued segments."""
         return self._queue.size
 
     def submit(self, segment, key):
@@ -184,8 +192,7 @@ class SegmentWorker:
                     self.dropped += 1
                     return False
             elif not (
-                self._queue.drop_oldest("YOU")
-                or self._queue.drop_oldest("OTHERS")
+                self._queue.drop_oldest("YOU") or self._queue.drop_oldest("OTHERS")
             ):
                 self.dropped += 1
                 return False
@@ -199,37 +206,33 @@ class SegmentWorker:
     # ----------------------------------------------------------
 
     def _run(self):
-
+        """Transcribe queued segments until the queue is stopped."""
         while True:
-
             segment = self._queue.get()
 
             if segment is None:
                 break
 
             try:
-                with self._activity:
-                    self._inflight += 1
-
                 self._process(segment)
             except Exception as e:
                 print(f"Transcription error ({segment.get('key')}): {e}")
             finally:
-                with self._activity:
-                    self._inflight -= 1
-                    self._activity.notify_all()
+                self._queue.done()
 
     def _process(self, segment):
-
+        """Transcribe one segment and deliver its transcript."""
         key = segment["key"]
         channel = segment["channel"]
         audio_s = float(segment["duration"])
 
-        analysis = frame_to_16k_mono({
-            "pcm": segment["audio"],
-            "channels": segment["channels"],
-            "sample_rate": segment["sample_rate"],
-        })
+        analysis = frame_to_16k_mono(
+            {
+                "pcm": segment["audio"],
+                "channels": segment["channels"],
+                "sample_rate": segment["sample_rate"],
+            }
+        )
 
         prompt = self.previous_text[channel] or None
 
@@ -269,12 +272,14 @@ class SegmentWorker:
             text = entry["text"].strip()
             if not text:
                 continue
-            items.append({
-                "speaker": channel,
-                "start": round(base + entry["start"], 3),
-                "end": round(base + entry["end"], 3),
-                "text": text,
-            })
+            items.append(
+                {
+                    "speaker": channel,
+                    "start": round(base + entry["start"], 3),
+                    "end": round(base + entry["end"], 3),
+                    "text": text,
+                }
+            )
 
         # Safety net only: overlaps exist when a forced cut (or a tight
         # restart over trailing silence) repeated words.
