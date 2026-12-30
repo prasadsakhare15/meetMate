@@ -62,6 +62,7 @@ server/.secret_key
 # ==============================
 
 models/
+server/.model-cache/
 *.bin
 *.pt
 *.pth

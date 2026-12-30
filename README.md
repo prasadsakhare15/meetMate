@@ -32,6 +32,193 @@ Raw audio never leaves the user's machine. Only transcribed text is sent to the 
 
 ## How it works
 
+### Completed meeting history
+
+When a meeting ends, the server archives its transcript and metadata in the
+`meeting_history` table of `server/users.db`. The existing JSONL journal and
+state snapshots still support live recovery. Completed snapshots with a known
+owner are imported on server startup. Older transcript files without a
+matching owned snapshot cannot be imported automatically.
+
+The API accepts the access token returned by `/auth/login` or `/auth/register`
+in an `Authorization: Bearer <token>` header.
+
+| Endpoint | Result |
+|---|---|
+| `GET /meetings` | Completed meetings for the signed-in user |
+| `GET /meetings?q=launch&limit=20&offset=0` | Search titles and transcript text with pagination |
+| `GET /meetings/{meeting_id}/transcript` | Meeting metadata and timestamped segments |
+
+Times in history metadata are Unix seconds. Segment times are seconds from the
+meeting start. Titles use the setup title when provided, or the meeting start
+time in UTC.
+
+### Pre-meeting setup
+
+Open **Pre-meeting setup** in the desktop app to enter objectives, agenda,
+project details and notes. Add up to five PDF or UTF-8 text files, each up to
+3 MB. PDFs may contain up to 50 pages and need selectable text. Each document
+is stored as up to 12,000 extracted characters. Live suggestions use up to
+16,000 document characters in total.
+
+Choose no history, specific completed meetings, or all relevant meetings.
+The choice is saved with the meeting. Historical retrieval will be implemented
+in the RAG phase. User-provided notes and document excerpts already appear
+in the live suggestion context. Use **Save setup** to save a draft and **Find
+saved drafts** to reopen it. Starting with unsaved changes saves them first.
+
+The setup endpoints are `GET /meeting-setups`, `GET /meeting-setups/{id}` and
+`PUT /meeting-setups/{id}`. They use the same bearer token as meeting history.
+
+### Meeting knowledge base (Phase 4)
+
+Completed transcripts and their setup documents are indexed in the background.
+The worker uses Sentence Transformers on CPU, Qdrant for vectors, and a
+LangChain retriever for search. Live transcription continues if indexing fails.
+Jobs retry with a delay and resume after a server restart. Existing completed
+meetings are queued when the worker first starts.
+
+From the repository root, start Qdrant with Docker Desktop running.
+
+```powershell
+docker compose -f docker-compose.rag.yml up -d
+```
+
+In the server virtual environment, install the CPU version of PyTorch and the
+optional dependencies. The first index downloads the embedding model.
+
+```powershell
+cd server
+python -m pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+python -m pip install -r requirements-rag.txt
+```
+
+Set `RAG_ENABLED=1` in `server/.env` and restart the server. The default
+`QDRANT_URL` is `http://127.0.0.1:6333`. A server running in a container needs a
+Qdrant URL reachable from that container. To stop Qdrant, run
+`docker compose -f docker-compose.rag.yml down` from the repository root.
+The named volume retains its data.
+
+The API accepts the same bearer token as meeting history. For example, send
+`POST /knowledge/search` with a JSON body containing `query`, `history_mode`
+and, for `selected` mode, `meeting_ids`. The default `none` mode returns no
+history. `POST /knowledge/meetings/{id}/search` searches one completed meeting.
+`POST /knowledge/setups/{id}/search` uses that setup's saved history choice.
+`GET /knowledge/meetings/{id}/status` reports the indexing state. Results include
+passage text, score, meeting reference, and transcript timestamps and speakers
+or a document filename. Results appear after indexing completes.
+
+Change `RAG_EMBEDDING_MODEL` or `RAG_MODEL_REVISION` to create a separate index
+version. Pin a model revision for reproducible embeddings. Old collections
+remain in Qdrant until removed by the operator. Meeting retention schedules
+deletion of indexed passages for expired meetings when the worker is running.
+
+Run the knowledge tests with the optional dependencies installed.
+
+```powershell
+python -m unittest -v test_knowledge test_meeting_chat
+```
+
+To include the real embedding model test, set `RAG_REAL_MODEL_TEST=1` in the
+environment before running the same command. This may download the model.
+
+### Meeting AI chat
+
+Open **Meeting AI chat** in Electron. Choose the current meeting, selected
+completed meetings, or all your completed meetings. Current meeting chat uses
+the live transcript, setup notes and document excerpts. Its historical scope
+comes from the saved pre-meeting setup. Historical search requires RAG to be
+enabled and the meetings to finish indexing. Expand a source to see its excerpt
+and timestamp. Follow-up questions retain up to four previous exchanges in the
+current chat session. Chat history is cleared when the scope changes or you sign out.
+
+`POST /meeting-chat/ask` accepts `question`, `scope`, and either `meeting_id`
+for `current` or `meeting_ids` for `selected`. The `all_relevant` scope uses
+all completed meetings for the signed-in user. Optional `turns` contain prior
+questions and answers. The response includes `answer`, `sources`, `insufficient`
+and `warnings`. Groq must be configured for answers. Source IDs returned by the
+model are checked against the supplied evidence. This check does not establish
+that every claim in an answer is supported by its source.
+
+### Action items
+
+With `GROQ_API_KEY` configured, completed meetings are queued for background
+action-item extraction. Set `ACTION_ITEMS_ENABLED=0` to disable the worker.
+Live transcription does not wait for extraction. Open **Action items** in Electron
+to review, edit, filter, or delete tasks and inspect their source excerpts and
+timestamps. Select an older completed meeting to request extraction if needed.
+Retrying a completed extraction does not overwrite reviewed tasks.
+
+Only explicit dates with a year are converted into due dates. Relative wording
+such as “Friday” is retained for review and can be assigned a date manually.
+Overdue filtering uses the current UTC date and excludes completed tasks.
+When meeting history expires, its task records remain, but stored source excerpts
+are removed. Extraction sends transcript batches to Groq.
+
+The authenticated API provides `GET /action-items`, `PATCH /action-items/{id}`,
+and `DELETE /action-items/{id}`. Use `POST /action-items/meetings/{id}/extract`
+to request extraction and `GET /action-items/meetings/{id}/status` to check it.
+Run `python -m unittest -v test_action_items` from `server/` to test this feature.
+
+### Intelligence workflows
+
+Open **Intelligence dashboard** in Electron and select one to five completed
+meetings. Generate a summary, follow-up email draft, progress report, or list of
+unresolved discussions. LangGraph runs the load, generation, and validation steps
+and LangChain invokes the Groq generation step. The dashboard shows task counts
+and highlights from recent saved reports. Select a report to inspect its source
+meeting timestamps.
+
+Long transcripts are sampled across their timelines when more than 20 chunks
+are available. Such reports are marked partial. Source IDs are checked against
+the supplied transcript chunks, but this does not guarantee factual accuracy.
+Review reports before using them. Email drafts can be edited and explicitly
+approved. Approval is recorded in SQLite and no email is sent. Saved reports
+and their references remain in SQLite if the underlying meeting history expires.
+
+The authenticated API provides `POST /meeting-workflows/run` with `kind` and
+`meeting_ids`, `GET /meeting-workflows/dashboard`, `GET /meeting-workflows`,
+and `PATCH /meeting-workflows/{id}/draft` with `subject`, `body`, `version`
+from the report's `updated_at`, and `approve`. A stale version returns 409.
+Install `server/requirements.txt` and configure `GROQ_API_KEY` before generating
+reports. Run `python -m unittest -v test_workflows` from `server/` for the
+workflow tests.
+
+### End-to-end verification
+
+With the RAG dependencies installed, run the isolated synthetic smoke test from
+`server/`.
+
+```powershell
+python smoke_meetmate.py
+python smoke_meetmate.py --live-groq
+```
+
+The first command uses real sentence embeddings and an in-memory Qdrant
+instance. The second also sends the synthetic transcripts to the configured
+Groq API for chat, task extraction and an email draft. Both use a temporary
+SQLite database and leave existing meeting history untouched. The embedding
+model may download on first use. To use the repository's existing model cache
+without network access, set `HF_HOME` to the absolute path of
+`server/.model-cache` and `HF_HUB_OFFLINE=1`.
+
+For the automated suites, run `python -m unittest discover -p "test_*.py"`
+from `server/`, `python -m unittest test_setup` and `python test_pipeline.py`
+from `agent/`, and `npm test` from `desktop/`. A real microphone and system
+audio check still requires starting the desktop app and selecting devices.
+
+`TRANSCRIPT_RETENTION_SECONDS`, when set above zero, also expires archived
+history during the server's periodic retention check. The default is unlimited.
+Back up the SQLite database alongside the transcript directory if history needs
+to survive a host replacement.
+
+Run the history and existing meeting tests from `server/` after installing
+`requirements-dev.txt` in the server environment.
+
+```powershell
+python -m unittest -v test_meetings test_meeting_history test_meeting_setup
+```
+
 Transcript latency depends on when the agent closes a segment and whether
 Whisper can transcribe faster than speech arrives. Two segmentation modes
 ship behind `SEGMENTATION_MODE`:

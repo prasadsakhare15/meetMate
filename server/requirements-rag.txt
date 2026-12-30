@@ -1,0 +1,7 @@
+-r requirements.txt
+qdrant-client==1.14.2
+langchain-core==0.3.72
+langsmith==0.3.45
+sentence-transformers==3.4.1
+transformers==4.48.3
+torch==2.5.1

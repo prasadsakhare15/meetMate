@@ -1,4 +1,4 @@
-const { app, BrowserWindow, globalShortcut, ipcMain } = require("electron");
+const { app, BrowserWindow, dialog, globalShortcut, ipcMain } = require("electron");
 
 const path = require("path");
 const fs = require("fs");
@@ -222,6 +222,14 @@ ipcMain.on("REQUEST_HELP", () => {
 
 ipcMain.on("agent-message", (_event, message) => {
   sendToAgent(message);
+});
+
+ipcMain.handle("choose-context-documents", async () => {
+  const result = await dialog.showOpenDialog(mainWindow, {
+    properties: ["openFile", "multiSelections"],
+    filters: [{ name: "PDF and text", extensions: ["pdf", "txt"] }],
+  });
+  return result.canceled ? [] : result.filePaths;
 });
 
 ipcMain.on("toggle-collapse", (_event, isCollapsed) => {

@@ -4,6 +4,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from urllib.parse import urlencode
 
 from dotenv import load_dotenv
 
@@ -188,6 +189,7 @@ class MeetingAgent:
             self.start_capture(
                 message.get("output_index"),
                 message.get("mic_index"),
+                message.get("meeting_id"),
             )
             return
 
@@ -211,6 +213,38 @@ class MeetingAgent:
 
         if msg_type == "AUTH":
             self._handle_auth(message)
+            return
+
+        if msg_type in ("SAVE_SETUP", "LIST_MEETINGS", "LIST_SETUPS", "LOAD_SETUP"):
+            if not self.authenticated or not self.cloud_client.token:
+                self._send_to_ui({"type": "AUTH_REQUIRED"})
+                return
+            threading.Thread(target=self._setup_request, args=(message, self.cloud_client.token),
+                             daemon=True).start()
+            return
+
+        if msg_type == "ASK_CHAT":
+            if not self.authenticated or not self.cloud_client.token:
+                self._send_to_ui({"type": "AUTH_REQUIRED"})
+                return
+            token = self.cloud_client.token
+            meeting_id = self.cloud_client.meeting_id
+            threading.Thread(target=self._chat_request, args=(message, token, meeting_id),
+                             daemon=True).start()
+            return
+
+        if msg_type == "WORKFLOW_REQUEST":
+            if not self.authenticated or not self.cloud_client.token:
+                self._send_to_ui({"type": "AUTH_REQUIRED"})
+                return
+            threading.Thread(target=self._workflow_request, args=(message, self.cloud_client.token), daemon=True).start()
+            return
+
+        if msg_type == "ACTION_REQUEST":
+            if not self.authenticated or not self.cloud_client.token:
+                self._send_to_ui({"type": "AUTH_REQUIRED"})
+                return
+            threading.Thread(target=self._action_request, args=(message, self.cloud_client.token), daemon=True).start()
             return
 
         if msg_type == "HELP_ME":
@@ -471,7 +505,100 @@ class MeetingAgent:
             }
         )
 
-    def start_capture(self, output_index, mic_index):
+    def _workflow_request(self, message, token):
+        operation = message.get("operation")
+        try:
+            if operation == "dashboard":
+                result = auth_client.authorized_request("/meeting-workflows/dashboard", token)
+            elif operation == "run":
+                body = {"kind": message.get("kind"), "meeting_ids": message.get("meeting_ids", [])}
+                result = auth_client.authorized_request("/meeting-workflows/run", token, "POST", body, timeout=120)
+            elif operation == "review":
+                run_id = str(uuid.UUID(message["run_id"]))
+                result = auth_client.authorized_request(f"/meeting-workflows/{run_id}/draft", token, "PATCH",
+                                                         message["review"])
+            else:
+                raise ValueError("Unknown workflow operation.")
+            response = {"type": "WORKFLOW_RESULT", "ok": True, "result": result}
+        except (auth_client.AuthError, ValueError, TypeError, KeyError, OSError) as error:
+            response = {"type": "WORKFLOW_RESULT", "ok": False, "error": str(error)}
+        response.update(operation=operation, request_id=message.get("request_id"))
+        if self.authenticated and self.cloud_client.token == token:
+            self._send_to_ui(response)
+
+    def _action_request(self, message, token):
+        operation = message.get("operation")
+        try:
+            if operation == "list":
+                query = {"limit": 100, "offset": max(0, int(message.get("offset", 0)))}
+                if message.get("status"):
+                    query["status"] = message["status"]
+                if message.get("overdue"):
+                    query["overdue"] = "true"
+                result = auth_client.authorized_request("/action-items?" + urlencode(query), token)
+            elif operation in ("update", "delete"):
+                item_id = str(uuid.UUID(message["item_id"]))
+                method = "PATCH" if operation == "update" else "DELETE"
+                result = auth_client.authorized_request(f"/action-items/{item_id}", token, method,
+                                                        message.get("changes") if operation == "update" else None)
+            elif operation in ("extract", "status"):
+                meeting_id = str(uuid.UUID(message["meeting_id"]))
+                method = "POST" if operation == "extract" else "GET"
+                result = auth_client.authorized_request(f"/action-items/meetings/{meeting_id}/{operation}", token, method)
+            else:
+                raise ValueError("Unknown action item operation.")
+            response = {"type": "ACTION_RESULT", "ok": True, "result": result}
+        except (auth_client.AuthError, ValueError, TypeError, KeyError, OSError) as error:
+            response = {"type": "ACTION_RESULT", "ok": False, "error": str(error)}
+        response.update(operation=operation, request_id=message.get("request_id"))
+        if self.authenticated and self.cloud_client.token == token:
+            self._send_to_ui(response)
+
+    def _chat_request(self, message, token, active_meeting_id):
+        try:
+            scope = message.get("scope")
+            if scope == "current" and not active_meeting_id:
+                raise auth_client.AuthError("Start a meeting to ask about the current meeting.")
+            body = {"question": message.get("question"), "scope": scope,
+                    "meeting_id": active_meeting_id if scope == "current" else None,
+                    "meeting_ids": message.get("meeting_ids", []), "turns": message.get("turns", [])}
+            result = auth_client.authorized_request("/meeting-chat/ask", token, "POST", body, timeout=120)
+            response = {"type": "CHAT_RESULT", "ok": True, **result}
+        except (auth_client.AuthError, ValueError, TypeError, OSError) as error:
+            response = {"type": "CHAT_RESULT", "ok": False, "error": str(error)}
+        response["request_id"] = message.get("request_id")
+        if self.authenticated and self.cloud_client.token == token:
+            self._send_to_ui(response)
+
+    def _setup_request(self, message, token):
+        kind = message["type"]
+        response_type = {"LIST_MEETINGS": "MEETING_LIST", "SAVE_SETUP": "SETUP_RESULT",
+                         "LIST_SETUPS": "SETUP_LIST", "LOAD_SETUP": "SETUP_LOADED"}[kind]
+        try:
+            if kind == "LIST_MEETINGS":
+                offset = max(0, int(message.get("offset", 0)))
+                result = auth_client.authorized_request(f"/meetings?limit=100&offset={offset}", token)
+            elif kind == "LIST_SETUPS":
+                result = auth_client.authorized_request("/meeting-setups", token)
+            elif kind == "LOAD_SETUP":
+                meeting_id = str(uuid.UUID(message["meeting_id"]))
+                result = auth_client.authorized_request(f"/meeting-setups/{meeting_id}", token)
+            else:
+                meeting_id = message.get("meeting_id") or str(uuid.uuid4())
+                if str(uuid.UUID(meeting_id)) != meeting_id:
+                    raise ValueError("Invalid meeting ID.")
+                context = dict(message.get("context") or {})
+                context["documents"] = auth_client.read_context_documents(message.get("paths", []))
+                result = auth_client.authorized_request(f"/meeting-setups/{meeting_id}", token, "PUT", context)
+            response = {"type": response_type, "ok": True, **result}
+            if kind == "LIST_MEETINGS":
+                response["offset"] = offset
+        except (auth_client.AuthError, ValueError, TypeError, KeyError, OSError) as error:
+            response = {"type": response_type, "ok": False, "error": str(error)}
+        if self.authenticated and self.cloud_client.token == token:
+            self._send_to_ui(response)
+
+    def start_capture(self, output_index, mic_index, meeting_id=None):
         """Start capture and transcription with the selected devices."""
         if not self.authenticated:
             self._send_to_ui({"type": "AUTH_REQUIRED"})
@@ -508,7 +635,11 @@ class MeetingAgent:
 
             self._meeting_epoch = time.time()
 
-            meeting_id = str(uuid.uuid4())
+            if meeting_id is not None:
+                if str(uuid.UUID(meeting_id)) != meeting_id:
+                    raise ValueError("Invalid meeting ID.")
+            else:
+                meeting_id = str(uuid.uuid4())
             if self.worker is None:
                 if SEGMENTATION_MODE == "vad":
                     self.worker = SegmentWorker(
@@ -540,6 +671,7 @@ class MeetingAgent:
                 {
                     "type": "CAPTURE_STARTED",
                     "started_at": self.capture_started_at,
+                    "meeting_id": meeting_id,
                 }
             )
             self._send_status("Listening")
@@ -603,10 +735,11 @@ class MeetingAgent:
             self.worker.stop()
             self.worker = None
 
+        meeting_id = self.cloud_client.meeting_id
         self.cloud_client.end_meeting()
         self.capture_started_at = None
 
-        self._send_to_ui({"type": "CAPTURE_STOPPED"})
+        self._send_to_ui({"type": "CAPTURE_STOPPED", "meeting_id": meeting_id})
         self._send_status("Ready")
         print("Audio capture stopped from UI.")
 

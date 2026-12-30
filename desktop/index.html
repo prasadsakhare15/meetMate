@@ -114,6 +114,102 @@
         </section>
         <p id="operation-error" class="operation-error" role="alert" hidden></p>
 
+        <details class="utility-panel" id="intelligence-panel">
+          <summary>Intelligence dashboard</summary>
+          <div class="workflow-controls">
+            <p id="workflow-counts" class="empty"></p>
+            <div id="workflow-highlights" class="workflow-result"></div>
+            <label>Report type<select id="workflow-kind">
+              <option value="summary">Meeting summary and decisions</option>
+              <option value="follow_up_email">Follow-up email draft</option>
+              <option value="progress">Project progress</option>
+              <option value="unresolved">Unresolved discussions</option>
+            </select></label>
+            <p class="empty">Select 1–5 completed meetings. Reports use only these meetings.</p>
+            <ul id="workflow-meetings" class="setup-list"></ul>
+            <button id="workflow-more" type="button" class="small-btn" hidden>Load more meetings</button>
+            <div class="action-buttons">
+              <button id="workflow-run" type="button" class="small-btn">Generate report</button>
+              <button id="workflow-refresh" type="button" class="small-btn">Refresh dashboard</button>
+            </div>
+            <p id="workflow-status" class="empty" role="status"></p>
+            <label>Recent reports<select id="workflow-recent"></select></label>
+            <div id="workflow-result" class="workflow-result"></div>
+          </div>
+        </details>
+
+        <details class="utility-panel" id="action-panel">
+          <summary>Action items</summary>
+          <div class="action-controls">
+            <label>Status filter<select id="action-filter">
+              <option value="">All statuses</option><option>Pending</option><option>In Progress</option><option>Completed</option>
+            </select></label>
+            <label class="action-checkbox"><input type="checkbox" id="action-overdue"> Overdue only</label>
+            <button id="action-refresh" type="button" class="small-btn">Refresh tasks</button>
+            <label>Extract from a completed meeting<select id="action-meeting"></select></label>
+            <button id="action-extract" type="button" class="small-btn">Extract action items</button>
+            <button id="action-more-meetings" type="button" class="small-btn" hidden>Load more meetings</button>
+            <p id="action-status" class="empty" role="status"></p>
+            <ul id="action-items" class="action-items"></ul>
+            <button id="action-more" type="button" class="small-btn" hidden>Load more tasks</button>
+          </div>
+        </details>
+
+        <details class="utility-panel" id="meeting-chat-panel">
+          <summary>Meeting AI chat</summary>
+          <div class="chat-controls">
+            <label>Search scope
+              <select id="chat-scope">
+                <option value="current" disabled>Current meeting and its configured history</option>
+                <option value="selected" selected>Selected completed meetings</option>
+                <option value="all_relevant">All my completed meetings</option>
+              </select>
+            </label>
+            <div id="chat-selection">
+              <ul id="chat-meetings" class="setup-list"></ul>
+              <button id="chat-load-more" type="button" class="small-btn" hidden>Load more</button>
+            </div>
+            <ol id="chat-messages" class="chat-messages" aria-live="polite"></ol>
+            <label>Question<textarea id="chat-question" rows="3" maxlength="2000" placeholder="What did we decide about the database?"></textarea></label>
+            <button id="chat-ask" type="button" class="small-btn">Ask AI</button>
+            <p id="chat-status" class="empty" role="status"></p>
+          </div>
+        </details>
+
+        <details class="utility-panel" id="meeting-setup-panel">
+          <summary>Pre-meeting setup</summary>
+          <fieldset id="meeting-setup-fields" class="meeting-setup-fields">
+            <button id="list-setups" type="button" class="small-btn">Find saved drafts</button>
+            <div id="setup-drafts" hidden>
+              <label>Saved draft<select id="setup-draft-select"></select></label>
+              <button id="load-setup" type="button" class="small-btn">Load draft</button>
+            </div>
+            <label>Meeting title<input id="setup-title" maxlength="160" placeholder="Project review" /></label>
+            <label>Objectives<textarea id="setup-objectives" maxlength="3000" rows="2"></textarea></label>
+            <label>Agenda<textarea id="setup-agenda" maxlength="3000" rows="2"></textarea></label>
+            <label>Project details<textarea id="setup-project" maxlength="3000" rows="2"></textarea></label>
+            <label>Important notes<textarea id="setup-notes" maxlength="3000" rows="2"></textarea></label>
+            <button id="add-context-documents" type="button" class="small-btn">Add PDF or text files</button>
+            <p class="empty">Up to 5 files, 3 MB each. PDFs must contain selectable text. Live suggestions use up to 16,000 document characters in total.</p>
+            <ul id="setup-documents" class="setup-list"></ul>
+            <label>Meeting history
+              <select id="setup-history-mode">
+                <option value="none">No previous meetings</option>
+                <option value="selected">Selected meetings</option>
+                <option value="all_relevant">All relevant meetings</option>
+              </select>
+            </label>
+            <div id="setup-history-selection" hidden>
+              <p class="empty">Choose the meetings to include.</p>
+              <ul id="setup-history-list" class="setup-list"></ul>
+              <button id="load-more-meetings" type="button" class="small-btn" hidden>Load more</button>
+            </div>
+            <p class="empty">History choices apply to meeting chat when RAG is enabled.</p>
+            <button id="save-setup" type="button" class="small-btn">Save setup</button>
+          </fieldset>
+          <p id="setup-status" class="empty" role="status"></p>
+        </details>
+
         <section class="audio-panel" aria-label="Audio">
           <div class="meter-grid">
             <label>You <meter id="you-level" min="0" max="1" value="0"></meter></label>

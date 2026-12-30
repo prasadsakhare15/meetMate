@@ -28,4 +28,6 @@ contextBridge.exposeInMainWorld("meetingAssistant", {
   sendToAgent: (message) => {
     ipcRenderer.send("agent-message", message);
   },
+
+  chooseContextDocuments: () => ipcRenderer.invoke("choose-context-documents"),
 });

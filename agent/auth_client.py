@@ -6,6 +6,7 @@ environment is converted to its http(s) base, so ``CLOUD_WS_URL`` stays the
 single place the cloud server is configured.
 """
 
+import base64
 import json
 import os
 import urllib.error
@@ -87,3 +88,41 @@ def update_password(username: str, old_password: str, new_password: str) -> dict
             "new_password": new_password,
         },
     )
+
+
+def authorized_request(path, token, method="GET", body=None, timeout=60):
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    request = urllib.request.Request(
+        _http_base_url() + path, data=data, method=method,
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as error:
+        try:
+            detail = json.loads(error.read().decode("utf-8")).get("detail", "")
+        except (ValueError, UnicodeError):
+            detail = ""
+        raise AuthError(detail if isinstance(detail, str) and detail else f"Server error (HTTP {error.code}).") from None
+    except (urllib.error.URLError, TimeoutError, OSError) as error:
+        raise AuthError(f"Cannot reach the server: {error}") from None
+
+
+def read_context_documents(paths):
+    if not isinstance(paths, list) or len(paths) > 5:
+        raise AuthError("Choose up to five documents.")
+    documents = []
+    for raw in paths:
+        path = Path(raw)
+        if path.suffix.lower() not in (".pdf", ".txt"):
+            raise AuthError("Only PDF and TXT documents are supported.")
+        try:
+            with path.open("rb") as file:
+                data = file.read(3 * 1024 * 1024 + 1)
+        except OSError:
+            raise AuthError(f"Could not read {path.name}.") from None
+        if not data or len(data) > 3 * 1024 * 1024:
+            raise AuthError(f"{path.name} must be between 1 byte and 3 MB.")
+        documents.append({"name": path.name, "data_base64": base64.b64encode(data).decode("ascii")})
+    return documents

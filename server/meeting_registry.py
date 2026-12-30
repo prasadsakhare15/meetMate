@@ -7,14 +7,20 @@ survives both a dropped WebSocket and a cloud server restart.
 """
 
 import json
+import logging
 import os
 import re
+import sqlite3
 import time
+from datetime import datetime
 from pathlib import Path
 from uuid import UUID
 
 from meeting_context import MeetingContext
+from meeting_repository import MeetingRepository
 from transcript_store import TranscriptStore
+
+logger = logging.getLogger(__name__)
 
 
 # How long a disconnected or finished meeting stays resumable.
@@ -51,6 +57,9 @@ class MeetingState:
             label=meeting_id,
         )
         self.owner_user_id = owner_user_id
+        self.started_at = time.time()
+        self.ended_at = None
+        self.setup = None
         self.last_auto_suggest = 0.0
         self.last_auto_question = ""
 
@@ -95,6 +104,9 @@ class MeetingState:
         data = {
             "meeting_id": self.meeting_id,
             "owner_user_id": self.owner_user_id,
+            "started_at": self.started_at,
+            "ended_at": self.ended_at,
+            "setup": self.setup,
             "ended": self.ended,
             "last_seen": self.last_seen,
             "last_auto_suggest": self.last_auto_suggest,
@@ -156,6 +168,18 @@ class MeetingState:
         state.last_seen = float(
             data.get("last_seen", time.time())
         )
+        # Older snapshots recorded the local start time in the export name.
+        try:
+            legacy_start = datetime.strptime(
+                Path(state.store.json_file).name[:23], "meeting_%Y%m%d_%H%M%S"
+            ).timestamp()
+        except ValueError:
+            legacy_start = state.last_seen - max(
+                (segment["end"] for segment in state.store.segments), default=0
+            )
+        state.started_at = float(data.get("started_at", legacy_start))
+        state.ended_at = float(data.get("ended_at") or state.last_seen) if state.ended else None
+        state.setup = data.get("setup")
         state.last_auto_suggest = float(
             data.get("last_auto_suggest", 0.0)
         )
@@ -174,6 +198,7 @@ class MeetingRegistry:
         transcript_dir="transcripts",
         ttl=None,
         transcript_retention=None,
+        repository=None,
     ):
 
         self.state_dir = state_dir
@@ -183,6 +208,8 @@ class MeetingRegistry:
             TRANSCRIPT_RETENTION_SECONDS if transcript_retention is None else transcript_retention
         )
         self._last_transcript_prune = None
+        self.repository = repository
+        self._pending_archives = {}
 
         self._meetings = {}
         self._load_existing()
@@ -217,6 +244,9 @@ class MeetingRegistry:
         if Path(self.state_dir, f"{meeting_id}.json").exists():
             raise ValueError("The saved meeting could not be restored.")
 
+        if self.repository is not None and self.repository.contains(meeting_id):
+            raise ValueError("This meeting has already ended.")
+
         state = MeetingState(
             meeting_id,
             transcript_dir=self.transcript_dir,
@@ -238,8 +268,10 @@ class MeetingRegistry:
 
         state.ended = True
         state.touch()
+        state.ended_at = state.last_seen
         state.save()
         state.store.flush_exports(force=True)
+        self._archive(state)
 
         return state
 
@@ -263,6 +295,9 @@ class MeetingRegistry:
         except Exception as e:
             print(f"Could not restore meeting {meeting_id}: {e}")
             return None
+
+        if state.ended and not self._archive(state):
+            return state
 
         if time.time() - state.last_seen > self.ttl:
             self._delete_state_file(meeting_id)
@@ -302,6 +337,9 @@ class MeetingRegistry:
 
             print(f"Evicting stale meeting {meeting_id}.")
 
+            if state.ended and not self._archive(state):
+                continue
+
             self._meetings.pop(meeting_id, None)
             self._delete_state_file(meeting_id)
 
@@ -315,6 +353,11 @@ class MeetingRegistry:
         if self._last_transcript_prune is not None and now - self._last_transcript_prune < 3600:
             return
         self._last_transcript_prune = now
+        if self.repository is not None:
+            try:
+                self.repository.expire_before(now - self.transcript_retention)
+            except sqlite3.Error:
+                logger.exception("Could not expire meeting history")
         directory = Path(self.transcript_dir)
         if not directory.is_dir():
             return
@@ -341,6 +384,26 @@ class MeetingRegistry:
             except OSError as error:
                 print(f"Could not prune expired transcript: {error}")
 
+    def _archive(self, state):
+        if self.repository is None or not state.ended:
+            return True
+        # Do not re-import content that has already passed the retention limit.
+        if self.transcript_retention > 0 and state.ended_at < time.time() - self.transcript_retention:
+            self._pending_archives.pop(state.meeting_id, None)
+            return True
+        try:
+            self.repository.save_completed(state)
+            self._pending_archives.pop(state.meeting_id, None)
+            return True
+        except (sqlite3.Error, OSError):
+            self._pending_archives[state.meeting_id] = state
+            logger.exception("Could not archive meeting %s; snapshot retained", state.meeting_id)
+            return False
+
+    def retry_archives(self):
+        for state in list(self._pending_archives.values()):
+            self._archive(state)
+
     def _delete_state_file(self, meeting_id):
 
         try:
@@ -354,4 +417,4 @@ class MeetingRegistry:
             pass
 
 
-REGISTRY = MeetingRegistry()
+REGISTRY = MeetingRegistry(repository=MeetingRepository())

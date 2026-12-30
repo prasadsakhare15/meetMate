@@ -178,6 +178,49 @@ summary { padding: 10px 12px; font-weight: 600; cursor: pointer; border-radius: 
 #test-audio { margin-top: 10px; }
 #account-username { padding-left: 7px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 .account-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.meeting-setup-fields { display: grid; gap: 8px; min-width: 0; padding: 0; border: 0; }
+.meeting-setup-fields label { display: grid; gap: 4px; color: var(--muted); font-size: 12px; }
+.meeting-setup-fields input, .meeting-setup-fields textarea, .meeting-setup-fields select {
+  width: 100%; padding: 6px 8px; border: 1px solid var(--border);
+  border-radius: 7px; background: #1a1d25; color: var(--text); font: inherit;
+}
+.meeting-setup-fields textarea { resize: vertical; }
+.setup-list { margin: 0; padding: 0; list-style: none; max-height: 180px; overflow: auto; }
+.setup-list li { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 0; overflow-wrap: anywhere; }
+.setup-list li label { display: flex; align-items: center; color: var(--text); }
+.setup-list input[type="checkbox"] { width: auto; }
+.chat-controls { display: grid; gap: 8px; }
+.chat-controls label { display: grid; gap: 4px; color: var(--muted); font-size: 12px; }
+.chat-controls select, .chat-controls textarea {
+  width: 100%; padding: 6px 8px; border: 1px solid var(--border);
+  border-radius: 7px; background: #1a1d25; color: var(--text); font: inherit;
+}
+.chat-messages { margin: 0; padding: 0; list-style: none; max-height: 300px; overflow: auto; }
+.chat-messages li { padding: 8px; margin: 5px 0; border: 1px solid var(--border); border-radius: 8px; overflow-wrap: anywhere; }
+.chat-messages p { margin: 4px 0; white-space: pre-wrap; }
+.chat-source { margin-top: 5px; color: var(--muted); font-size: 12px; }
+.chat-source summary { padding: 3px 0; }
+.action-controls, .action-edit { display: grid; gap: 8px; }
+.action-controls label { display: grid; gap: 4px; color: var(--muted); font-size: 12px; }
+.action-controls .action-checkbox { display: flex; align-items: center; }
+.action-controls input:not([type="checkbox"]), .action-controls select, .action-controls textarea {
+  width: 100%; padding: 5px 7px; border: 1px solid var(--border);
+  border-radius: 7px; background: #1a1d25; color: var(--text); font: inherit;
+}
+.action-items { margin: 0; padding: 0; list-style: none; }
+.action-items > li { padding: 9px; margin: 6px 0; border: 1px solid var(--border); border-radius: 8px; overflow-wrap: anywhere; }
+.action-items p { margin: 4px 0; white-space: pre-wrap; }
+.action-buttons { display: flex; gap: 6px; flex-wrap: wrap; }
+.action-overdue { color: var(--danger); }
+.workflow-controls, .workflow-result { display: grid; gap: 8px; min-width: 0; }
+.workflow-controls label { display: grid; gap: 4px; color: var(--muted); font-size: 12px; }
+.workflow-controls select, .workflow-controls textarea, .workflow-controls input:not([type="checkbox"]) {
+  width: 100%; padding: 6px 8px; border: 1px solid var(--border);
+  border-radius: 7px; background: #1a1d25; color: var(--text); font: inherit;
+}
+.workflow-result { overflow-wrap: anywhere; white-space: pre-wrap; }
+.workflow-result p { margin: 3px 0; }
+.workflow-result ul { margin: 0; padding-left: 20px; }
 .transcript { padding: 0; list-style: none; max-height: 165px; overflow-y: auto; scrollbar-width: thin; }
 .transcript li + li { margin-top: 9px; }
 .transcript span { color: var(--muted); font-size: 11px; }

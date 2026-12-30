@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 from conversation_processor import ConversationProcessor
 from llm_client import LLMClient
 from meeting_registry import REGISTRY, is_meeting_id
+from setup_routes import format_setup_context
 
 
 AUTO_SUGGEST_COOLDOWN = 45         # default; env AUTO_SUGGEST_COOLDOWN overrides
@@ -225,6 +226,8 @@ class MeetingSession:
             return
 
         try:
+            setup = (REGISTRY.repository.load_setup(self.user_id, meeting_id)
+                     if REGISTRY.repository is not None else None)
             state, created = REGISTRY.get_or_create(meeting_id, self.user_id)
         except ValueError as error:
             await self.send_error(str(error))
@@ -244,6 +247,8 @@ class MeetingSession:
             self._detach_sync()
 
         self.state = state
+        if created:
+            state.setup = setup
         self.generation = state.attach(self.websocket)
 
         print(
@@ -415,7 +420,7 @@ class MeetingSession:
             if self.state is None:  # meeting ended while waiting
                 return
 
-            meeting_context = self.state.context.build_context()
+            meeting_context = self._build_context()
 
             if not meeting_context.strip():
                 return
@@ -506,9 +511,10 @@ class MeetingSession:
         # takes over from any pending auto-suggest.
         await self._cancel_auto_suggest()
 
-        meeting_context = self.state.context.build_context()
+        meeting_context = self._build_context()
 
-        if not self.state.context.get_recent_conversation() and not self.state.context.summary:
+        if (not self.state.context.get_recent_conversation() and not self.state.context.summary
+                and not format_setup_context(self.state.setup)):
             await self.send({
                 "type": "SUGGESTION",
                 "meeting_id": self.state.meeting_id,
@@ -518,6 +524,11 @@ class MeetingSession:
             return
 
         await self._generate_and_send_suggestion(meeting_context)
+
+    def _build_context(self):
+        provided = format_setup_context(self.state.setup)
+        recent = self.state.context.build_context()
+        return "\n\n".join(part for part in (provided, recent) if part)
 
     async def _generate_and_send_suggestion(
         self,
